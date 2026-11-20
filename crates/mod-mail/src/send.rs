@@ -19,6 +19,13 @@ use tower_core::Db;
 
 /// Pause between two real sends (provider courtesy, as in the old tool).
 pub const PACE: Duration = Duration::from_secs(1);
+/// `mail_setting` key: `1` = stop the running Custom run before its next mail.
+pub const STOP_KEY: &str = "custom_run_stop";
+
+/// Ask the running Custom run to stop before its next mail.
+pub fn request_stop(db: &Db) -> Result<()> {
+    db.write(|c| store::setting_set(c, STOP_KEY, "1"))
+}
 
 /// Refuse unless the instance's live-send flag is on.
 pub fn require_send_enabled(inst: &MailInstance) -> Result<()> {
@@ -104,6 +111,13 @@ pub fn send_custom(db: &Db, inst: &MailInstance, transport: &dyn Transport, ids:
     let mut res = json!({"attempted": rows.len(), "sent": 0, "failed": 0, "skipped": 0, "unknown": 0, "blocked": 0, "results": []});
     let mut first = true;
     for r in rows {
+        // Stop (the UI's Send button turns into Stop while a run is going): checked before every row, so the
+        // run halts between mails — never between a claim and its transport call.
+        if db.read(|c| store::setting_get(c, STOP_KEY))?.as_deref() == Some("1") {
+            res["stopped"] = json!(true);
+            note(&mut res, "skipped", json!({"id": r.id, "to": r.to_email, "status": "skipped", "error": "run stopped"}));
+            continue;
+        }
         // VALIDATE (the same check import / re-arm use)
         let verrs = db.read(|c| Ok(store::validate_mail(c, inst, &r)))?;
         if !verrs.is_empty() {
@@ -202,6 +216,7 @@ pub fn send_custom(db: &Db, inst: &MailInstance, transport: &dyn Transport, ids:
 pub fn run_custom(db: &Db, inst: &MailInstance, transport: &dyn Transport, ids: &[String], digests: &BTreeMap<String, String>, pace: Duration) -> Result<Value> {
     let run_id = format!("custom-{}-{}", std::process::id(), tower_core::now());
     anyhow::ensure!(db.write(|c| store::run_acquire(c, KIND_CUSTOM, &run_id))?, "a Custom run is already in progress");
+    db.write(|c| store::setting_set(c, STOP_KEY, "0"))?;
     let res = send_custom(db, inst, transport, ids, digests, pace);
     let stored = match &res {
         Ok(v) => v.clone(),
@@ -339,6 +354,27 @@ pub(crate) mod tests {
         assert_eq!(r["blocked"], 1);
         assert_eq!(f.sent_count(), 1);
         assert_eq!(led(&t)[0].0, "pending");
+    }
+
+    #[test]
+    fn stop_halts_before_the_next_mail() {
+        let z = live();
+        let t = setup(&z);
+        t.db.write(|c| store::add_mails(c, &z, &json!([{"id": "m2", "to": "b@example.com", "placeholders": {"gutschein": "2"}}]))).unwrap();
+        let f = FakeTransport::new();
+        let mut d = dg(&t, &z, "m1");
+        d.extend(dg(&t, &z, "m2"));
+        request_stop(&t.db).unwrap();
+        // a stop left over from an earlier run is cleared when a new run starts
+        let r = run_custom(&t.db, &z, &f, &ids(&["m1"]), &dg(&t, &z, "m1"), Duration::ZERO).unwrap();
+        assert_eq!(r["sent"], 1);
+        // a stop during a run skips every remaining row, claims nothing for them
+        request_stop(&t.db).unwrap();
+        let r = send_custom(&t.db, &z, &f, &ids(&["m2"]), &d, Duration::ZERO).unwrap();
+        assert_eq!((r["sent"].as_i64(), r["skipped"].as_i64(), r["stopped"].as_bool()), (Some(0), Some(1), Some(true)));
+        assert_eq!(f.sent_count(), 1);
+        assert_eq!(led(&t).len(), 1);
+        assert_eq!(t.db.read(|c| store::get_mail(c, "m2")).unwrap().unwrap().state, "ready");
     }
 
     #[test]
