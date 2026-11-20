@@ -1,0 +1,30 @@
+[package]
+name = "mod-mail"
+edition.workspace = true
+version.workspace = true
+description = "Shared tower module: mail (Custom queue, Sent Out ledger, Resend transport) — one crate, one instance per app (ADR 0022)"
+
+[features]
+# `web` (default, via the app's server) pulls the axum routes. The app's MCP binary links this crate for its
+# MCP tools; feature unification still pulls axum in there (accepted cost, as for the app modules).
+default = ["web"]
+web = ["dep:axum", "tower-core/web"]
+
+[dependencies]
+anyhow.workspace = true
+axum = { workspace = true, optional = true }
+base64.workspace = true
+hex.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ureq.workspace = true
+# module contract (ADR 0006 / 0016): the kernel only — never an app crate, never another module crate
+tower-core.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
