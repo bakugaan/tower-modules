@@ -4,16 +4,19 @@
 //! (English, `quintlabs`). Both get the module id `mail`, permission `mail`, and their own `mail_*` tables in
 //! their own DB — no mail data crosses apps.
 //!
-//! Implemented here (plan steps 3–6): the store (send ledger with folded-in Resend evidence, Custom queue,
-//! templates, run lock, settings), the renderer, the Resend transport behind [`Transport`], the Custom and
-//! Sent Out routes + background auto-recheck, the MCP tools and the UI tabs Custom + Sent Out (EN + DE).
-//! Follow-up, Overview and Newsletter (step 7) build on [`FollowupSource`] and the feature flags; only the
-//! trait signature exists so far.
+//! Implemented here: the store (send ledger with folded-in Resend evidence, Custom queue, templates, run lock,
+//! settings), the renderer, the Resend transport behind [`Transport`], the Custom and Sent Out routes +
+//! background auto-recheck, the MCP tools, Follow-up + Overview (feature-flagged, over the host's
+//! [`FollowupSource`]), Newsletter (subscriber CSVs, writer spawn, local send log), the one-shot legacy import
+//! ([`legacy`]) and the UI tabs (EN + DE).
 //!
 //! Safety order of a send: VALIDATE → RENDER → CONFIRM (digest) → CLAIM (ledger) → SEND → RECORD. Live sending
 //! is off unless the instance's env flag (`ZWERK_MAIL_SEND` / `TW_MAIL_SEND`) is `on`.
 
+pub mod followup;
+pub mod legacy;
 pub mod mcp;
+pub mod newsletter;
 pub mod render;
 pub mod send;
 pub mod sentout;
@@ -124,12 +127,17 @@ pub struct FollowupOrder {
 
 /// Host-supplied follow-up data (ADR 0022 §6): mod-mail cannot depend on an app's domain crate, so the app
 /// implements this over its own tables. zwerk: `orders` (status `Abgeschlossen`, `date`) + `clients`
-/// (`good_customer`, `mail_sent`, `email`). Signature only — nothing implements it yet (plan step 7).
+/// (`good_customer`, `mail_sent`, `email`).
 pub trait FollowupSource: Send + Sync {
     /// Completed orders with a sale date in `[from, to]` (`YYYY-MM-DD`, inclusive), each with its client.
     fn completed_orders(&self, db: &Db, from: &str, to: &str) -> anyhow::Result<Vec<FollowupOrder>>;
     /// Set the client's `mail_sent` through the app's write door (`tower_core::write`) with `actor`.
     fn mark_mail_sent(&self, db: &Db, client_id: i64, actor: &str) -> anyhow::Result<()>;
+    /// The Overview tab's customer panels (cards, order kinds, purchases by year, good_customer × mail_sent,
+    /// duplicate e-mails) over the host's tables. `null` = no Overview data.
+    fn overview(&self, _db: &Db) -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::Value::Null)
+    }
 }
 
 /// An instance of the mail module — a config value (ADR 0022 §1).
@@ -245,7 +253,11 @@ impl Module for MailModule {
         MIGRATIONS
     }
     fn seed(&self, c: &rusqlite::Connection) -> anyhow::Result<()> {
-        store::seed_default_template(c, self.inst.lang)
+        store::seed_default_template(c, self.inst.lang)?;
+        if self.inst.features.followup {
+            followup::seed_templates(c)?;
+        }
+        Ok(())
     }
     #[cfg(feature = "web")]
     fn routes(&self, host: Arc<tower_core::module::Host>) -> Option<axum::Router> {

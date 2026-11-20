@@ -1,0 +1,31 @@
+Subject: How is it settling in?
+
+Dear {first_name},
+
+thank you once more for your purchase. We hope it has settled into its new place
+just as you pictured it. Many of our pieces have already outlasted several decades
+and more than one home. The new ones are made to do the same.
+
+If something is not as it should be, simply reply to this mail and we will take
+care of it.
+
+[[review]]And one small request. A family business like ours lives on recommendation,
+and a few honest words on Google do more for us than any advertisement. A photo of
+the piece in its new surroundings would be the nicest thing of all.
+{review_link}
+
+We always acquire new pieces for our gallery. If one of them catches your eye, this link takes 10% off your entire purchase. The discount
+is applied at checkout, no code needed.
+{discount_link}
+
+[[/review]]
+Warm regards from Berlin,
+Philip
+
+{logo}
+Suarezstr. 61
+14057 Berlin
+
+0172 52 52 531
+mail@zeitwerk-home.de
+https://zeitwerk-home.de/

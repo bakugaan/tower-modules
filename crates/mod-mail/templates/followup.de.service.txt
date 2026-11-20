@@ -1,0 +1,21 @@
+Subject: (Zeitwerk Home) Ihr Auftrag
+
+Guten Tag {first_name} {last_name},
+
+vielen Dank noch mal für Ihr Vertrauen. Wir hoffen, das Ergebnis ist so geworden, wie Sie es sich vorgestellt haben.
+
+[[review]]Eine kleine Bitte. Ein Familienbetrieb wie unserer lebt von Empfehlungen, und ein paar persönliche Zeilen bei Google bewirken für uns mehr als jede Werbung. Gerne auch mit einem Foto, aber tun Sie sich keinen Zwang an. Hier der Link zur Rezension: {review_link}
+[[/review]]
+Wir restaurieren und produzieren in unserer Manufaktur ständig neue Stücke. Falls Ihnen etwas ins Auge fällt, haben wir für Ihren nächsten Einkauf 10% Rabatt hinterlegt. Über diesen Link wird der Rabatt beim Checkout automatisch angewendet:
+{discount_link}
+
+Herzliche Grüße,
+Philip Drozd
+
+{logo}
+Suarezstr. 61
+14057 Berlin
+
+0172 52 52 531
+mail@zeitwerk-home.de
+https://zeitwerk-home.de/
