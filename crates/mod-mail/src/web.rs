@@ -628,6 +628,15 @@ pub fn routes(host: Arc<Host>, inst: Arc<MailInstance>, transport: Arc<dyn Trans
     router(st)
 }
 
+/// Every route: the request user must be on the instance's allow-list (403 otherwise).
+async fn gate(State(s): State<St>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let user = req.extensions().get::<User>().map(|u| u.name.clone()).unwrap_or_default();
+    if !s.inst.allows(&user) {
+        return ApiError(StatusCode::FORBIDDEN, s.inst.lang.t("Mail ist für diesen Benutzer nicht freigegeben", "mail is not enabled for this user").into()).into_response();
+    }
+    next.run(req).await
+}
+
 /// The routes without the background task (tests).
 pub fn router(st: St) -> Router {
     Router::new()
@@ -664,6 +673,7 @@ pub fn router(st: St) -> Router {
         .route("/newsletter/writer", get(nl_writer))
         .route("/newsletter/preview", post(nl_preview))
         .route("/newsletter/send", post(nl_send))
+        .route_layer(axum::middleware::from_fn_with_state(st.clone(), gate))
         .with_state(st)
 }
 
@@ -809,6 +819,9 @@ mod tests {
         let (s, v) = call(&r, "POST", "/newsletter/send", Some(json!({"text": "Hallo"}))).await;
         assert_eq!((s, v["sent"].as_bool()), (StatusCode::OK, Some(false)));
         assert_eq!(f.sent_count(), 2, "newsletter never reaches the transport");
+        // allow-list: the Zeitwerk instance is Philip's only
+        let req = Request::builder().uri("/config").extension(User { name: "artur".into(), csrf: String::new() }).body(Body::empty()).unwrap();
+        assert_eq!(r.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
         // the private instance has no follow-up / overview
         let t2 = testutil::db();
         let p = app(MailInstance::private(), &t2, f.clone());

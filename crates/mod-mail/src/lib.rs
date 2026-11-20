@@ -96,8 +96,9 @@ pub struct Features {
     pub overview: bool,
 }
 
-/// Newsletter config (step 7): subscriber export folder and writer command; `None` = empty list / "no writer
-/// configured".
+/// Newsletter config: subscriber export folder and writer; `None` = empty list / "no writer configured".
+/// `writer` is either a Claude Code skill file (`…/SKILL.md` or `….md`: run headless with the Arch `claude`
+/// binary, port of `nl_generate.py`) or a command (`<program> [args…]`, brief on stdin, draft on stdout).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct NewsletterCfg {
     pub subscriber_source: Option<PathBuf>,
@@ -153,6 +154,9 @@ pub struct MailInstance {
     pub send_env: &'static str,
     /// Env var that allows Resend reads (Verify / auto-recheck) while sending is off, e.g. `ZWERK_MAIL_VERIFY`.
     pub verify_env: &'static str,
+    /// Users allowed on the Mail routes (`None` = every logged-in user). The kernel's `permits()` lets every
+    /// user through today, so the instance enforces "Mail is Philip's" itself (ADR 0022 decision).
+    pub allowed_users: Option<Vec<String>>,
 }
 
 impl std::fmt::Debug for MailInstance {
@@ -172,6 +176,7 @@ impl MailInstance {
             followup_source,
             send_env: "ZWERK_MAIL_SEND",
             verify_env: "ZWERK_MAIL_VERIFY",
+            allowed_users: Some(vec!["philip".into()]),
         }
     }
     /// TriebWerk's instance: English, `quintlabs`, Custom + Newsletter (empty) + Sent Out, `TW_MAIL_SEND`.
@@ -184,6 +189,7 @@ impl MailInstance {
             followup_source: None,
             send_env: "TW_MAIL_SEND",
             verify_env: "TW_MAIL_VERIFY",
+            allowed_users: None,
         }
     }
     /// The identity for a row: absent/empty → the default (first); unknown or not owned here → error.
@@ -193,6 +199,10 @@ impl MailInstance {
             return self.identities.first().ok_or_else(|| anyhow::anyhow!("mail instance has no identity"));
         }
         self.identities.iter().find(|i| i.key == k).ok_or_else(|| anyhow::anyhow!("identity: {k:?} is not sent from this instance (owned: {})", self.identity_keys().join(", ")))
+    }
+    /// May `user` use the Mail routes?
+    pub fn allows(&self, user: &str) -> bool {
+        self.allowed_users.as_ref().is_none_or(|v| v.iter().any(|u| u.eq_ignore_ascii_case(user.trim())))
     }
     pub fn identity_keys(&self) -> Vec<&str> {
         self.identities.iter().map(|i| i.key.as_str()).collect()

@@ -227,18 +227,53 @@ pub fn writer_status(data: &Path) -> Value {
     v
 }
 
-/// The child command for a writer spec: `<program> [args…]` split on whitespace (the app passes a script path
-/// or `claude -p …`). The brief goes on stdin.
-pub fn writer_command(spec: &str) -> Result<Command> {
-    let mut parts = spec.split_whitespace();
-    let prog = parts.next().ok_or_else(|| anyhow!("writer command is empty"))?;
-    let mut cmd = Command::new(prog);
-    cmd.args(parts);
+/// The `claude` binary for a skill writer: `CLAUDE_BIN`, else `~/.local/bin/claude` (Arch install), else PATH.
+pub fn claude_bin() -> String {
+    if let Some(b) = std::env::var_os("CLAUDE_BIN").filter(|b| !b.is_empty()) {
+        return b.to_string_lossy().into();
+    }
+    let local = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin/claude"));
+    match local {
+        Some(p) if p.is_file() => p.display().to_string(),
+        _ => "claude".into(),
+    }
+}
+
+/// The prompt for a skill writer (verbatim intent of `nl_generate.build_prompt`).
+pub fn skill_prompt(skill: &Path, brief: &str) -> String {
+    format!(
+        "Run the /generate-newsletter skill defined in this file:\n{}\n\nRead that file and follow it exactly, including the brand context it tells you to load.\n\nReturn ONLY the finished newsletter text as plain text: no preamble, no commentary, no markdown fences, no headings, no explanation of what you did.\n\nBRIEF:\n{}\n",
+        skill.display(),
+        brief.trim()
+    )
+}
+
+/// The child process + its stdin for a writer spec. A `.md` spec is a Claude Code skill: `claude -p
+/// --dangerously-skip-permissions`, the prompt on stdin, run where the skill's `.claude` tree lives. Anything
+/// else is `<program> [args…]` with the brief on stdin. Both strip the API keys.
+pub fn writer_command(spec: &str, brief: &str) -> Result<(Command, String)> {
+    let spec = spec.trim();
+    let (mut cmd, input) = if spec.ends_with(".md") {
+        let skill = PathBuf::from(spec);
+        anyhow::ensure!(skill.is_file(), "newsletter skill not found: {spec}");
+        let mut c = Command::new(claude_bin());
+        c.args(["-p", "--dangerously-skip-permissions"]);
+        if let Some(root) = skill.ancestors().find(|a| a.join(".claude").is_dir()) {
+            c.current_dir(root);
+        }
+        (c, skill_prompt(&skill, brief))
+    } else {
+        let mut parts = spec.split_whitespace();
+        let prog = parts.next().ok_or_else(|| anyhow!("writer command is empty"))?;
+        let mut c = Command::new(prog);
+        c.args(parts);
+        (c, brief.to_string())
+    };
     for k in STRIPPED_ENV {
         cmd.env_remove(k);
     }
     cmd.env("PYTHONIOENCODING", "utf-8");
-    Ok(cmd)
+    Ok((cmd, input))
 }
 
 /// Strip a wrapping markdown fence (as `nl_generate.clean`).
@@ -273,7 +308,7 @@ pub fn run_writer(inst: &MailInstance, data: &Path, brief: &str, timeout: Durati
         write_status(data, &v)?;
         Ok(v)
     };
-    let mut cmd = match writer_command(&spec) {
+    let (mut cmd, input) = match writer_command(&spec, &brief) {
         Ok(c) => c,
         Err(e) => return finish(json!({"state": "error", "error": e.to_string(), "finished_at": now()})),
     };
@@ -282,7 +317,7 @@ pub fn run_writer(inst: &MailInstance, data: &Path, brief: &str, timeout: Durati
         Err(e) => return finish(json!({"state": "error", "error": format!("could not start the writer: {e}"), "finished_at": now()})),
     };
     if let Some(mut si) = child.stdin.take() {
-        let _ = si.write_all(brief.as_bytes());
+        let _ = si.write_all(input.as_bytes());
     }
     let mut so = child.stdout.take().unwrap();
     let mut se = child.stderr.take().unwrap();
@@ -394,5 +429,16 @@ mod tests {
         let r = run_writer(&inst, &t.dir, "x", Duration::from_millis(300)).unwrap();
         assert!(r["error"].as_str().unwrap().contains("timed out"), "{r}");
         assert_eq!(clean_draft("```text\nHallo\n```"), "Hallo");
+        // a skill writer: claude -p with the prompt on stdin, run in the skill's project root
+        std::fs::create_dir_all(t.dir.join("proj/.claude/skills/gn")).unwrap();
+        let skill = t.dir.join("proj/.claude/skills/gn/SKILL.md");
+        std::fs::write(&skill, "x").unwrap();
+        let (c, input) = writer_command(&skill.display().to_string(), "Herbst").unwrap();
+        assert!(c.get_program().to_string_lossy().ends_with("claude"));
+        assert_eq!(c.get_args().collect::<Vec<_>>(), vec!["-p", "--dangerously-skip-permissions"]);
+        assert_eq!(c.get_current_dir(), Some(t.dir.join("proj").as_path()));
+        assert!(input.contains("SKILL.md") && input.ends_with("BRIEF:\nHerbst\n"));
+        assert!(c.get_envs().any(|(k, v)| k == "ANTHROPIC_API_KEY" && v.is_none()), "key removed from the child env");
+        assert!(writer_command("/nope/SKILL.md", "b").is_err());
     }
 }
