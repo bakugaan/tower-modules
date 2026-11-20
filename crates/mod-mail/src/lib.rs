@@ -154,6 +154,9 @@ pub struct MailInstance {
     pub send_env: &'static str,
     /// Env var that allows Resend reads (Verify / auto-recheck) while sending is off, e.g. `ZWERK_MAIL_VERIFY`.
     pub verify_env: &'static str,
+    /// Env var that swaps in a fake transport (`on`) for a sandbox on a DB copy: "sends" are recorded with
+    /// `fake-…` ids and nothing leaves the machine. Never set it on a live unit.
+    pub fake_env: &'static str,
     /// Users allowed on the Mail routes (`None` = every logged-in user). The kernel's `permits()` lets every
     /// user through today, so the instance enforces "Mail is Philip's" itself (ADR 0022 decision).
     pub allowed_users: Option<Vec<String>>,
@@ -176,6 +179,7 @@ impl MailInstance {
             followup_source,
             send_env: "ZWERK_MAIL_SEND",
             verify_env: "ZWERK_MAIL_VERIFY",
+            fake_env: "ZWERK_MAIL_FAKE",
             allowed_users: Some(vec!["philip".into()]),
         }
     }
@@ -189,6 +193,7 @@ impl MailInstance {
             followup_source: None,
             send_env: "TW_MAIL_SEND",
             verify_env: "TW_MAIL_VERIFY",
+            fake_env: "TW_MAIL_FAKE",
             allowed_users: None,
         }
     }
@@ -207,13 +212,17 @@ impl MailInstance {
     pub fn identity_keys(&self) -> Vec<&str> {
         self.identities.iter().map(|i| i.key.as_str()).collect()
     }
-    /// Live sending on? Only when `<send_env>=on` in this process's environment.
+    /// Sending on? `<send_env>=on`, or the sandbox's fake transport (`<fake_env>=on`, never reaches anyone).
     pub fn send_enabled(&self) -> bool {
-        env_on(self.send_env)
+        env_on(self.send_env) || self.fake_transport()
     }
-    /// Resend reads allowed? Sending on, or `<verify_env>=on`.
+    /// Sandbox fake transport switched on?
+    pub fn fake_transport(&self) -> bool {
+        env_on(self.fake_env)
+    }
+    /// Resend reads allowed? Real sending on, or `<verify_env>=on` (the fake transport never turns them on).
     pub fn verify_enabled(&self) -> bool {
-        self.send_enabled() || env_on(self.verify_env)
+        env_on(self.send_env) || env_on(self.verify_env)
     }
 }
 
@@ -238,7 +247,8 @@ pub struct MailModule {
 
 impl MailModule {
     pub fn new(inst: MailInstance) -> MailModule {
-        Self::with_transport(inst, Arc::new(ResendTransport::default()))
+        let t: Arc<dyn Transport> = if inst.fake_transport() { Arc::new(transport::SandboxTransport::default()) } else { Arc::new(ResendTransport::default()) };
+        Self::with_transport(inst, t)
     }
     /// Same, with an explicit transport (tests, a mock server).
     pub fn with_transport(inst: MailInstance, transport: Arc<dyn Transport>) -> MailModule {
@@ -340,7 +350,14 @@ mod tests {
         let mut off = testutil::zeitwerk();
         off.send_env = "MOD_MAIL_TEST_NEVER_SET_SEND";
         off.verify_env = "MOD_MAIL_TEST_NEVER_SET_VERIFY";
+        off.fake_env = "MOD_MAIL_TEST_NEVER_SET_FAKE";
         assert!(!off.send_enabled() && !off.verify_enabled());
+        // the sandbox fake: sending works (nothing leaves), provider reads stay off
+        off.fake_env = "MOD_MAIL_TEST_FAKE_ON";
+        // SAFETY: a unique test-only variable
+        unsafe { std::env::set_var("MOD_MAIL_TEST_FAKE_ON", "on") };
+        assert!(off.send_enabled() && off.fake_transport() && !off.verify_enabled());
+        assert!(z.allows("Philip") && !z.allows("artur") && p.allows("anyone"));
     }
 
     #[test]

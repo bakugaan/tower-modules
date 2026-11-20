@@ -250,6 +250,21 @@ impl Transport for FakeTransport {
     }
 }
 
+/// The sandbox transport (`<APP>_MAIL_FAKE=on`): accepts every mail with a unique `fake-<pid>-<n>` id and never
+/// touches the network; provider reads answer `sent`. For a dev server on a DB copy only.
+#[derive(Default)]
+pub struct SandboxTransport {
+    pub inner: FakeTransport,
+}
+impl Transport for SandboxTransport {
+    fn send(&self, mail: &OutMail) -> Result<String, SendError> {
+        self.inner.send(mail).map(|id| format!("fake-{}-{}", std::process::id(), id.trim_start_matches("fake-")))
+    }
+    fn retrieve(&self, message_id: &str) -> Result<Value, String> {
+        self.inner.retrieve(message_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

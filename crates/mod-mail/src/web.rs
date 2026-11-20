@@ -104,7 +104,7 @@ async fn config(State(s): State<St>) -> R {
         "followup_test_to": fu_test_to, "newsletter_writer": s.inst.newsletter.writer.is_some(),
         "lang": s.inst.lang, "features": s.inst.features,
         "identities": s.inst.identities.iter().map(|i| json!({"key": i.key, "from": i.from, "reply_to": i.reply_to, "logo": i.logo.is_some()})).collect::<Vec<_>>(),
-        "send_enabled": s.inst.send_enabled(), "send_env": s.inst.send_env, "verify_enabled": s.inst.verify_enabled(),
+        "send_enabled": s.inst.send_enabled(), "send_env": s.inst.send_env, "fake_transport": s.inst.fake_transport(), "verify_enabled": s.inst.verify_enabled(),
         "test_to": test_to,
     })))
 }
