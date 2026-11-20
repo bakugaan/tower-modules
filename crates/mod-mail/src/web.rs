@@ -18,7 +18,16 @@
 //! POST /custom/test                 {to, id?|template?, name?, identity?} — one mail to `to` only
 //! GET  /sent-out?category=&q=&limit=&offset=
 //! POST /sent-out/refresh            {ids?, limit?} — Verify with Resend (owned ids only)
+//! (feature followup) GET /followup?q= · GET /followup.csv · GET /followup/status · POST /followup/send
+//!   {order_ids?, variants?} · POST /followup/stop · POST /followup/manual {order_id} · POST /followup/test
+//!   {to, variant?} · GET /followup/templates?name= · POST /followup/templates/{name} · GET /followup/preview
+//!   · POST /followup/repair
+//! (feature overview) GET /overview
+//! (feature newsletter) GET /newsletter · GET|POST /newsletter/template · POST /newsletter/generate {brief}
+//!   · GET /newsletter/writer · POST /newsletter/preview {text} · POST /newsletter/send {text} (local log only)
 
+use crate::followup::{self, RunReq};
+use crate::newsletter;
 use crate::send::{self, TestReq};
 use crate::sentout::{self, RefreshOpts};
 use crate::store::{self, KIND_CUSTOM};
@@ -30,13 +39,13 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tower_core::module::Host;
-use tower_core::module::web::ApiError;
+use tower_core::module::web::{ApiError, User};
 
 pub const MAX_IMPORT_BYTES: usize = 2 * 1024 * 1024;
 
@@ -90,8 +99,9 @@ fn fields_doc(inst: &MailInstance) -> Value {
 
 async fn config(State(s): State<St>) -> R {
     let st = s.clone();
-    let test_to = blocking(move || st.host.db.read(|c| store::setting_get(c, "custom_test_to"))).await?;
+    let (test_to, fu_test_to) = blocking(move || st.host.db.read(|c| Ok((store::setting_get(c, "custom_test_to")?, followup::test_to(c)?)))).await?;
     Ok(Json(json!({
+        "followup_test_to": fu_test_to, "newsletter_writer": s.inst.newsletter.writer.is_some(),
         "lang": s.inst.lang, "features": s.inst.features,
         "identities": s.inst.identities.iter().map(|i| json!({"key": i.key, "from": i.from, "reply_to": i.reply_to, "logo": i.logo.is_some()})).collect::<Vec<_>>(),
         "send_enabled": s.inst.send_enabled(), "send_env": s.inst.send_env, "verify_enabled": s.inst.verify_enabled(),
@@ -361,6 +371,255 @@ async fn sent_out_refresh(State(s): State<St>, h: HeaderMap, body: Bytes) -> R {
     Ok(Json(sum))
 }
 
+
+// ── Follow-up (feature `followup`) ─────────────────────────────────────────────────────────────
+
+fn fu_src(s: &St) -> Result<Arc<dyn crate::FollowupSource>, ApiError> {
+    if !s.inst.features.followup {
+        return Err(bad(StatusCode::NOT_FOUND, "follow-up is not enabled on this instance (not found)"));
+    }
+    s.inst.followup_source.clone().ok_or_else(|| bad(StatusCode::NOT_FOUND, "no follow-up source configured (not found)"))
+}
+
+#[derive(Deserialize, Default)]
+struct FuQ {
+    q: Option<String>,
+    name: Option<String>,
+    template: Option<String>,
+}
+
+async fn fu_list(State(s): State<St>, Query(q): Query<FuQ>) -> R {
+    let src = fu_src(&s)?;
+    let st = s.clone();
+    let mut v = blocking(move || followup::worklist(&st.host.db, &st.inst, src.as_ref(), q.q.as_deref().unwrap_or(""), followup::today())).await?;
+    v["ok"] = json!(true);
+    Ok(Json(v))
+}
+
+async fn fu_csv(State(s): State<St>) -> Result<Response, ApiError> {
+    let src = fu_src(&s)?;
+    let st = s.clone();
+    let body = blocking(move || {
+        let today = followup::today();
+        let cfg = st.host.db.read(followup::load_cfg)?;
+        let os = followup::orders(&st.host.db, src.as_ref(), &cfg, today)?;
+        let (mut el, _) = st.host.db.read(|c| followup::select(c, &os, &cfg, today, followup::now_naive()))?;
+        el.sort_by(|a, b| b.sale_date.cmp(&a.sale_date));
+        Ok(followup::csv(&el, st.inst.lang))
+    })
+    .await?;
+    let name = format!("attachment; filename=\"zeitwerk-followup-{}.csv\"", followup::today().format("%Y-%m-%d"));
+    Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()), (header::CONTENT_DISPOSITION, name)], body).into_response())
+}
+
+async fn fu_status(State(s): State<St>) -> R {
+    fu_src(&s)?;
+    let st = s.clone();
+    let mut v = blocking(move || st.host.db.read(|c| store::run_status(c, followup::KIND))).await?;
+    let st = s.clone();
+    v["test_to"] = json!(blocking(move || st.host.db.read(followup::test_to)).await?);
+    v["ok"] = json!(true);
+    Ok(Json(v))
+}
+
+async fn fu_send(State(s): State<St>, Extension(u): Extension<User>, h: HeaderMap, body: Bytes) -> R {
+    let src = fu_src(&s)?;
+    let data = if body.is_empty() { json!({}) } else { json_body(&h, &body)? };
+    let req: RunReq = serde_json::from_value(data).map_err(|e| bad(StatusCode::BAD_REQUEST, format!("bad request: {e}")))?;
+    let st = s.clone();
+    blocking(move || {
+        send::require_send_enabled(&st.inst)?;
+        let r = st.host.db.read(|c| store::run_status(c, followup::KIND))?;
+        anyhow::ensure!(r["running"] != json!(true), "a follow-up run is already in progress");
+        Ok(())
+    })
+    .await
+    .map_err(|e| ApiError(if e.1.contains("switched off") { StatusCode::FORBIDDEN } else if e.1.contains("in progress") { StatusCode::CONFLICT } else { e.0 }, e.1))?;
+    let st = s.clone();
+    let actor = u.name.clone();
+    tokio::task::spawn_blocking(move || {
+        let r = followup::run(&st.host.db, &st.inst, src.as_ref(), st.transport.as_ref(), &req, &actor, followup::today(), send::PACE);
+        if let Err(e) = &r {
+            tracing::warn!("mail: follow-up run failed: {e:#}");
+        }
+        st.host.emit("mail_send", &[], crate::ID, None);
+        st.host.emit("clients", &[], &actor, None);
+    });
+    Ok(Json(json!({"ok": true, "started": true})))
+}
+
+async fn fu_stop(State(s): State<St>) -> R {
+    fu_src(&s)?;
+    let st = s.clone();
+    blocking(move || st.host.db.write(|c| store::setting_set(c, followup::STOP_KEY, "1"))).await?;
+    Ok(Json(json!({"ok": true, "stopping": true})))
+}
+
+async fn fu_manual(State(s): State<St>, Extension(u): Extension<User>, h: HeaderMap, body: Bytes) -> R {
+    let src = fu_src(&s)?;
+    let data = json_body(&h, &body)?;
+    let oid = data["order_id"].as_i64().ok_or_else(|| bad(StatusCode::BAD_REQUEST, "order_id (integer) required"))?;
+    let st = s.clone();
+    let actor = u.name.clone();
+    let v = blocking(move || {
+        let r = st.host.db.read(|c| store::run_status(c, followup::KIND))?;
+        anyhow::ensure!(r["running"] != json!(true), "a follow-up run is in progress - wait a moment");
+        followup::mark_manual(&st.host.db, src.as_ref(), oid, &actor, followup::today())
+    })
+    .await?;
+    s.host.emit("mail_send", &[], crate::ID, None);
+    Ok(Json(v))
+}
+
+async fn fu_test(State(s): State<St>, h: HeaderMap, body: Bytes) -> R {
+    let src = fu_src(&s)?;
+    let data = json_body(&h, &body)?;
+    let to = data["to"].as_str().unwrap_or("").to_string();
+    let variant = data["variant"].as_str().map(str::to_string);
+    let st = s.clone();
+    blocking(move || followup::send_test(&st.host.db, &st.inst, src.as_ref(), st.transport.as_ref(), &to, variant.as_deref(), followup::today()))
+        .await
+        .map(Json)
+        .map_err(|e| if e.1.contains("switched off") { ApiError(StatusCode::FORBIDDEN, e.1) } else { e })
+}
+
+async fn fu_templates(State(s): State<St>, Query(q): Query<FuQ>) -> R {
+    fu_src(&s)?;
+    let st = s.clone();
+    blocking(move || {
+        st.host.db.read(|c| {
+            let name = q.name.clone().filter(|n| followup::TEMPLATES.contains(&n.as_str())).unwrap_or_else(|| "de".into());
+            let t = store::get_template(c, followup::KIND, &name)?;
+            Ok(Json(json!({"ok": true, "names": followup::TEMPLATES, "name": name, "text": t.as_ref().map(|t| t.text.clone()).unwrap_or_default(),
+                           "prev_text": t.and_then(|t| t.prev_text), "placeholders": ["{first_name}", "{last_name}", "{discount_link}", "{review_link}", "{logo}"]})))
+        })
+    })
+    .await
+}
+
+async fn fu_template_save(State(s): State<St>, Path(name): Path<String>, h: HeaderMap, body: Bytes) -> R {
+    fu_src(&s)?;
+    let data = json_body(&h, &body)?;
+    let text = data["text"].as_str().unwrap_or("").to_string();
+    let st = s.clone();
+    blocking(move || {
+        let (bytes, prev) = st.host.db.write(|c| followup::save_template(c, &name, &text))?;
+        Ok(Json(json!({"ok": true, "name": name, "bytes": bytes, "prev_bytes": prev})))
+    })
+    .await
+}
+
+async fn fu_preview(State(s): State<St>, Query(q): Query<FuQ>) -> R {
+    fu_src(&s)?;
+    let st = s.clone();
+    blocking(move || followup::preview(&st.host.db, &st.inst, q.template.as_deref().unwrap_or("de"), q.name.as_deref())).await.map(Json)
+}
+
+async fn fu_repair(State(s): State<St>, Extension(u): Extension<User>) -> R {
+    let src = fu_src(&s)?;
+    let st = s.clone();
+    let mut v = blocking(move || followup::repair(&st.host.db, src.as_ref(), &u.name)).await?;
+    v["ok"] = json!(true);
+    Ok(Json(v))
+}
+
+// ── Overview (feature `overview`) ──────────────────────────────────────────────────────────────
+
+async fn overview(State(s): State<St>) -> R {
+    if !s.inst.features.overview {
+        return Err(bad(StatusCode::NOT_FOUND, "overview is not enabled on this instance (not found)"));
+    }
+    let st = s.clone();
+    blocking(move || {
+        let customers = match &st.inst.followup_source {
+            Some(src) => src.overview(&st.host.db)?,
+            None => Value::Null,
+        };
+        let ledger = st.host.db.read(followup::ledger_counts)?;
+        let queue = st.host.db.read(store::stats)?;
+        Ok(Json(json!({"ok": true, "customers": customers, "ledger": ledger, "queue": queue})))
+    })
+    .await
+}
+
+// ── Newsletter (feature `newsletter`) ──────────────────────────────────────────────────────────
+
+fn nl_on(s: &St) -> Result<(), ApiError> {
+    if s.inst.features.newsletter { Ok(()) } else { Err(bad(StatusCode::NOT_FOUND, "newsletter is not enabled on this instance (not found)")) }
+}
+
+async fn nl_get(State(s): State<St>) -> R {
+    nl_on(&s)?;
+    let st = s.clone();
+    let mut v = blocking(move || st.host.db.read(|c| newsletter::overview(c, &st.inst, &st.host.data))).await?;
+    v["ok"] = json!(true);
+    Ok(Json(v))
+}
+
+async fn nl_template(State(s): State<St>) -> R {
+    nl_on(&s)?;
+    let st = s.clone();
+    let mut v = blocking(move || st.host.db.read(newsletter::template)).await?;
+    v["ok"] = json!(true);
+    Ok(Json(v))
+}
+
+async fn nl_template_save(State(s): State<St>, h: HeaderMap, body: Bytes) -> R {
+    nl_on(&s)?;
+    let data = json_body(&h, &body)?;
+    let text = data["text"].as_str().unwrap_or("").to_string();
+    let st = s.clone();
+    blocking(move || st.host.db.write(|c| newsletter::save_template(c, &text))).await.map(Json)
+}
+
+async fn nl_generate(State(s): State<St>, h: HeaderMap, body: Bytes) -> R {
+    nl_on(&s)?;
+    let data = json_body(&h, &body)?;
+    let brief = data["brief"].as_str().unwrap_or("").to_string();
+    if brief.trim().is_empty() {
+        return Err(bad(StatusCode::BAD_REQUEST, "brief is empty"));
+    }
+    if brief.chars().count() > newsletter::MAX_BRIEF {
+        return Err(bad(StatusCode::PAYLOAD_TOO_LARGE, format!("brief too large (> {} characters)", newsletter::MAX_BRIEF)));
+    }
+    if s.inst.newsletter.writer.is_none() {
+        return Err(bad(StatusCode::CONFLICT, s.inst.lang.t("kein Newsletter-Schreiber für diese Instanz konfiguriert", "no newsletter writer is configured for this instance")));
+    }
+    if newsletter::writer_status(&s.host.data)["state"] == "running" {
+        return Err(bad(StatusCode::CONFLICT, s.inst.lang.t("der Schreiber läuft bereits", "the writer is already running")));
+    }
+    // detached: the page polls /newsletter/writer (minute-scale run, 900 s cap)
+    let st = s.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = newsletter::run_writer(&st.inst, &st.host.data, &brief, newsletter::WRITER_TIMEOUT) {
+            tracing::warn!("mail: newsletter writer: {e:#}");
+        }
+    });
+    Ok(Json(json!({"ok": true, "started": true})))
+}
+
+async fn nl_writer(State(s): State<St>) -> R {
+    nl_on(&s)?;
+    let mut v = newsletter::writer_status(&s.host.data);
+    v["ok"] = json!(true);
+    v["configured"] = json!(s.inst.newsletter.writer.is_some());
+    Ok(Json(v))
+}
+
+async fn nl_preview(State(s): State<St>, h: HeaderMap, body: Bytes) -> R {
+    nl_on(&s)?;
+    let data = json_body(&h, &body)?;
+    Ok(Json(newsletter::preview(s.inst.lang, data["text"].as_str().unwrap_or(""))))
+}
+
+async fn nl_send(State(s): State<St>, h: HeaderMap, body: Bytes) -> R {
+    nl_on(&s)?;
+    let data = json_body(&h, &body)?;
+    let text = data["text"].as_str().unwrap_or("").to_string();
+    let st = s.clone();
+    blocking(move || st.host.db.write(|c| newsletter::log_send(c, &st.inst, &text))).await.map(Json)
+}
+
 /// The router (relative paths; the kernel nests it at `/api/m/mail`). Starts the auto-recheck task when a
 /// tokio runtime is present (always, inside the server).
 pub fn routes(host: Arc<Host>, inst: Arc<MailInstance>, transport: Arc<dyn Transport>) -> Router {
@@ -387,6 +646,24 @@ pub fn router(st: St) -> Router {
         .route("/custom/test", post(test_route))
         .route("/sent-out", get(sent_out))
         .route("/sent-out/refresh", post(sent_out_refresh))
+        .route("/followup", get(fu_list))
+        .route("/followup.csv", get(fu_csv))
+        .route("/followup/status", get(fu_status))
+        .route("/followup/send", post(fu_send))
+        .route("/followup/stop", post(fu_stop))
+        .route("/followup/manual", post(fu_manual))
+        .route("/followup/test", post(fu_test))
+        .route("/followup/templates", get(fu_templates))
+        .route("/followup/templates/{name}", post(fu_template_save))
+        .route("/followup/preview", get(fu_preview))
+        .route("/followup/repair", post(fu_repair))
+        .route("/overview", get(overview))
+        .route("/newsletter", get(nl_get))
+        .route("/newsletter/template", get(nl_template).post(nl_template_save))
+        .route("/newsletter/generate", post(nl_generate))
+        .route("/newsletter/writer", get(nl_writer))
+        .route("/newsletter/preview", post(nl_preview))
+        .route("/newsletter/send", post(nl_send))
         .with_state(st)
 }
 
@@ -427,7 +704,7 @@ mod tests {
         router(St { host, inst: Arc::new(inst), transport: f })
     }
     async fn call(r: &Router, m: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
-        let mut b = Request::builder().method(m).uri(uri);
+        let mut b = Request::builder().method(m).uri(uri).extension(User { name: "philip".into(), csrf: String::new() });
         if body.is_some() {
             b = b.header("content-type", "application/json");
         }
@@ -490,5 +767,53 @@ mod tests {
         let (_, c) = call(&r, "GET", "/config", None).await;
         assert_eq!(c["send_enabled"], false);
         assert_eq!(f.sent_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn followup_newsletter_overview_over_http() {
+        let t = testutil::db();
+        t.db.write(|c| followup::seed_templates(c)).unwrap();
+        let f = Arc::new(FakeTransport::new());
+        let mut z = send::tests::live();
+        let host = Arc::new(followup::tests::Host {
+            orders: vec![followup::tests::order(1, &(followup::today() - chrono::Duration::days(20)).format("%Y-%m-%d").to_string(), 1, "a@x.de")],
+            ..Default::default()
+        });
+        z.followup_source = Some(host.clone());
+        let r = app(z, &t, f.clone());
+        let (s, v) = call(&r, "GET", "/followup", None).await;
+        assert_eq!((s, v["total"].as_i64(), v["near_miss"].as_i64()), (StatusCode::OK, Some(1), Some(0)), "{v}");
+        assert!(v["rule"].as_str().unwrap().contains("Abgeschlossen"));
+        let (s, _) = call(&r, "POST", "/followup/test", Some(json!({"to": "me@example.com"}))).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(f.sent.lock().unwrap()[0].subject, "[TEST] (Zeitwerk Home) Ihr Einkauf");
+        let (s, _) = call(&r, "POST", "/followup/send", Some(json!({}))).await;
+        assert_eq!(s, StatusCode::OK);
+        for _ in 0..100 {
+            if call(&r, "GET", "/followup/status", None).await.1["last"]["sent"] == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(host.marked.lock().unwrap().clone(), vec![(1, "philip".to_string())], "writeback with the request user as actor");
+        let (_, so) = call(&r, "GET", "/sent-out?category=followup", None).await;
+        assert_eq!(so["total"], 1);
+        let (_, v) = call(&r, "GET", "/followup", None).await;
+        assert_eq!(v["total"], 0, "sent → off the worklist");
+        let (s, ov) = call(&r, "GET", "/overview", None).await;
+        assert_eq!((s, ov["ledger"]["total"].as_i64()), (StatusCode::OK, Some(1)));
+        let (_, nl) = call(&r, "GET", "/newsletter", None).await;
+        assert_eq!((nl["subscribers"]["configured"].as_bool(), nl["writer_configured"].as_bool()), (Some(false), Some(false)));
+        let (s, _) = call(&r, "POST", "/newsletter/generate", Some(json!({"brief": "x"}))).await;
+        assert_eq!(s, StatusCode::CONFLICT, "no writer configured");
+        let (s, v) = call(&r, "POST", "/newsletter/send", Some(json!({"text": "Hallo"}))).await;
+        assert_eq!((s, v["sent"].as_bool()), (StatusCode::OK, Some(false)));
+        assert_eq!(f.sent_count(), 2, "newsletter never reaches the transport");
+        // the private instance has no follow-up / overview
+        let t2 = testutil::db();
+        let p = app(MailInstance::private(), &t2, f.clone());
+        assert_eq!(call(&p, "GET", "/followup", None).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call(&p, "GET", "/overview", None).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call(&p, "GET", "/newsletter", None).await.0, StatusCode::OK);
     }
 }

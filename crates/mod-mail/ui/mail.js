@@ -1,12 +1,33 @@
 /* mod-mail page (tower-modules/crates/mod-mail, ADR 0022) — the kernel page #mail with tabs.
-   Tabs in this version: Custom (import → review → preview → send with digest) and Sent Out (ledger +
-   provider evidence). Follow-up / Overview / Newsletter come later (plan step 7) behind the instance's features.
+   Tabs: Overview + Follow-up (zwerk instance only, feature flags), Custom (import → review → preview → send with
+   digest), Newsletter (subscriber CSVs, writer, local send log) and Sent Out (ledger + provider evidence).
    Plain JS (ADR 0003), DOM via the shell's h(); no inline handlers or <script> (CSP). Strings: the module's own
    DE/EN table below, picked by the app's language (ADR 0018: zwerk German, TriebWerk English). */
 
 const MAIL_T = {
   de: {
     title: 'Mail', 'tab.custom': 'Eigene Mails', 'tab.sent': 'Gesendet',
+    'tab.overview': 'Übersicht', 'tab.followup': 'Follow-up', 'tab.newsletter': 'Newsletter',
+    'o.intro': 'Übersicht: Kunden und Aufträge aus zwerk, dazu das Versand-Ledger. Kein Spiegel mehr — die Zahlen sind live.',
+    'o.clients': 'Kunden', 'o.with_email': 'mit E-Mail', 'o.good': 'good_customer', 'o.mail_sent': 'mail_sent', 'o.ledger': 'Ledger-Zeilen',
+    'o.repairs': 'Rückschreiben offen', 'o.last_send': 'letzter Versand', 'o.kinds': 'Art des Auftrags', 'o.years': 'Käufe pro Jahr',
+    'o.matrix': 'good_customer × mail_sent', 'o.dups': 'doppelte E-Mails', 'o.queue': 'Eigene Mails', 'o.empty': '(leer)',
+    'f.intro': 'Follow-up: eine persönliche Mail pro abgeschlossenem Auftrag, ab 12 Tage nach dem Kauf. Gesendet wird nur über „Jetzt senden“ — es gibt keinen automatischen Lauf.',
+    'f.rule': 'Regel', 'f.due': '{n} fällig', 'f.near': '{n} noch nicht fällig', 'f.filter': 'Filter Name / E-Mail / Kunden-Nr …', 'f.csv': 'CSV herunterladen',
+    'f.send': 'Jetzt senden', 'f.stop': 'Stopp', 'f.test_to': 'Testmail an', 'f.test': 'Testmail', 'f.limit': 'höchstens {n} pro Lauf (ältester Auftrag zuerst)',
+    'f.col.name': 'Name', 'f.col.email': 'E-Mail', 'f.col.no': 'Kunden-Nr.', 'f.col.sale': 'Kauf', 'f.col.days': 'Tage', 'f.col.kinds': 'Art des Auftrags', 'f.col.hand': 'von Hand gesendet',
+    'f.copy': 'kopieren', 'f.copied': 'kopiert', 'f.hand_q': 'Follow-up an {name} als von Hand gesendet erfassen? (Ledger + mail_sent)',
+    'f.empty': 'Gerade ist kein Follow-up fällig.', 'f.none_match': 'Kein Eintrag passt zum Filter.',
+    'f.confirm': 'Bis zu {n} Follow-up-Mail(s) jetzt wirklich senden (älteste zuerst)?', 'f.started': 'Follow-up-Lauf gestartet',
+    'f.last': 'letzter Lauf {at}: {sent} gesendet · {failed} fehlgeschlagen · {unknown} unklar · {skipped} übersprungen · {queued} noch offen',
+    'f.never': 'noch kein Lauf', 'f.tpl': 'Mailtext', 'f.tpl_hint': 'Erste Zeile ist der Betreff. Platzhalter: {first_name} {last_name} {discount_link} {review_link} {logo}; [[review]]…[[/review]] fällt ohne Bewertungslink weg. Speichern behält die vorige Fassung.',
+    'f.tpl_save': 'Vorlage speichern', 'f.preview': 'Vorschau', 'f.variant': 'Vorlage',
+    'n.intro': 'Newsletter: Abonnenten aus dem Mailchimp-Export, Entwurf per Schreiber, gespeicherte Vorlage. „Senden“ protokolliert nur lokal — es geht keine Mail hinaus.',
+    'n.subs': 'Abonnenten', 'n.none': 'Für diese Instanz ist keine Empfängerliste hinterlegt — die Liste ist leer.', 'n.samples': 'Beispiel-Empfänger',
+    'n.brief': '1 · Briefing', 'n.process': 'Verarbeiten', 'n.no_writer': 'Kein Schreiber konfiguriert.', 'n.writing': 'Schreiber läuft … (bis zu 15 min)',
+    'n.editor': '2 · Text', 'n.chars': '{n} Zeichen', 'n.save': 'Als Vorlage speichern', 'n.saved': 'Vorlage gespeichert', 'n.preview': '3 · Vorschau',
+    'n.send': '4 · Senden (nur lokales Protokoll)', 'n.send_btn': 'Senden', 'n.empty': 'Der Text ist leer.', 'n.logged': 'Lokal protokolliert — keine Mail gesendet',
+    'n.open_rate': '5 · Öffnungsrate', 'n.history': '{n} Einträge im Protokoll', 'n.tpl_dot': 'Vorlage gespeichert', 'n.tpl_none': 'keine Vorlage',
     'c.intro': 'Eigene Mails: JSON-Datei ablegen (oder einfügen) — die Mails landen in einer Warteschlange, die du prüfst, ansiehst und von Hand sendest. Importieren sendet nie etwas. Automationen nutzen dieselbe Schlange über POST /api/m/mail/custom/import oder das MCP-Werkzeug mail_draft.',
     'c.drop': 'JSON-Datei hier ablegen', 'c.or': 'oder', 'c.pick': 'Datei wählen …', 'c.paste': '… oder JSON einfügen:',
     'c.import_paste': 'Eingefügtes JSON importieren', 'c.load_sample': 'Beispiel laden', 'c.download_sample': 'Beispiel herunterladen',
@@ -42,6 +63,27 @@ const MAIL_T = {
   },
   en: {
     title: 'Mail', 'tab.custom': 'Custom', 'tab.sent': 'Sent Out',
+    'tab.overview': 'Overview', 'tab.followup': 'Follow-up', 'tab.newsletter': 'Newsletter',
+    'o.intro': 'Overview: clients and orders from this app plus the send ledger. No mirror any more — the numbers are live.',
+    'o.clients': 'Clients', 'o.with_email': 'with e-mail', 'o.good': 'good_customer', 'o.mail_sent': 'mail_sent', 'o.ledger': 'Ledger rows',
+    'o.repairs': 'writebacks pending', 'o.last_send': 'last send', 'o.kinds': 'Order kinds', 'o.years': 'Purchases by year',
+    'o.matrix': 'good_customer × mail_sent', 'o.dups': 'duplicate e-mails', 'o.queue': 'Custom', 'o.empty': '(empty)',
+    'f.intro': 'Follow-up: one personal mail per completed order, 12 days after the sale. Mails go out only from “Send now” — there is no scheduled run.',
+    'f.rule': 'Rule', 'f.due': '{n} due', 'f.near': '{n} not yet due', 'f.filter': 'Filter name / e-mail / client no …', 'f.csv': 'Download CSV',
+    'f.send': 'Send now', 'f.stop': 'Stop', 'f.test_to': 'Test mail to', 'f.test': 'Test mail', 'f.limit': 'at most {n} per run (oldest order first)',
+    'f.col.name': 'Name', 'f.col.email': 'E-mail', 'f.col.no': 'Client no', 'f.col.sale': 'Sale', 'f.col.days': 'Days', 'f.col.kinds': 'Order kinds', 'f.col.hand': 'sent by hand',
+    'f.copy': 'copy', 'f.copied': 'copied', 'f.hand_q': 'Record the follow-up to {name} as sent by hand? (ledger + mail_sent)',
+    'f.empty': 'No follow-up is due right now.', 'f.none_match': 'Nothing matches the filter.',
+    'f.confirm': 'Really send up to {n} follow-up mail(s) now (oldest first)?', 'f.started': 'Follow-up run started',
+    'f.last': 'last run {at}: {sent} sent · {failed} failed · {unknown} unknown · {skipped} skipped · {queued} still queued',
+    'f.never': 'no run yet', 'f.tpl': 'Mail text', 'f.tpl_hint': 'First line is the subject. Placeholders: {first_name} {last_name} {discount_link} {review_link} {logo}; [[review]]…[[/review]] is dropped without a review link. Saving keeps the previous version.',
+    'f.tpl_save': 'Save template', 'f.preview': 'Preview', 'f.variant': 'Template',
+    'n.intro': 'Newsletter: subscribers from the Mailchimp export, draft by the writer, one saved template. “Send” only writes a local log — no mail goes out.',
+    'n.subs': 'Subscribers', 'n.none': 'No recipient list is configured for this instance — the list is empty.', 'n.samples': 'Sample recipients',
+    'n.brief': '1 · Brief', 'n.process': 'Process', 'n.no_writer': 'No writer configured.', 'n.writing': 'Writer running … (up to 15 min)',
+    'n.editor': '2 · Text', 'n.chars': '{n} chars', 'n.save': 'Save as template', 'n.saved': 'Template saved', 'n.preview': '3 · Preview',
+    'n.send': '4 · Send (local log only)', 'n.send_btn': 'Send', 'n.empty': 'The text is empty.', 'n.logged': 'Logged locally — no mail was sent',
+    'n.open_rate': '5 · Open rate', 'n.history': '{n} entries in the log', 'n.tpl_dot': 'template saved', 'n.tpl_none': 'no template',
     'c.intro': 'Custom — bring your own mails. Drop a JSON file (or paste it) and the mails land in a queue you review, preview and send by hand. Importing never sends anything. Automations use the same queue through POST /api/m/mail/custom/import or the MCP tool mail_draft.',
     'c.drop': 'Drop a JSON file here', 'c.or': 'or', 'c.pick': 'Choose file…', 'c.paste': '…or paste JSON:',
     'c.import_paste': 'Import pasted JSON', 'c.load_sample': 'Load sample', 'c.download_sample': 'Download sample',
@@ -84,7 +126,7 @@ function mt(key, vars) {
 }
 
 const MAIL_API = '/api/m/mail';
-const ML = { tab: 'custom', cfg: null, queue: null, sel: new Set(), q: '', so: { category: 'all', q: '', offset: 0, limit: 50 }, poll: null, soPoll: null, tpl: 'default' };
+const ML = { tab: null, cfg: null, queue: null, sel: new Set(), q: '', so: { category: 'all', q: '', offset: 0, limit: 50 }, poll: null, soPoll: null, tpl: 'default' };
 
 zw.pages.mail = { title: mt('title'), icon: '✉️', show: showMail };
 
@@ -98,7 +140,7 @@ const mlP = txt => h('p', { class: 'muted', style: 'max-width:820px;margin:4px 0
 const mlH = txt => h('h3', { style: 'margin:26px 0 6px;font-size:1em' }, txt);
 const mlValid = a => /^[^@\s<>,;]+@[^@\s<>,;]+\.[A-Za-z]{2,}$/.test((a || '').trim());
 
-function mlStopPolls() { clearTimeout(ML.poll); ML.poll = null; clearInterval(ML.soPoll); ML.soPoll = null; }
+function mlStopPolls() { clearTimeout(ML.poll); ML.poll = null; clearInterval(ML.soPoll); ML.soPoll = null; clearTimeout(ML.nlPoll); ML.nlPoll = null; }
 
 async function showMail() {
   if (S.detail || $('#detail').classList.contains('open')) closeDetail();
@@ -107,12 +149,20 @@ async function showMail() {
   $('#title').textContent = `✉️ ${mt('title')}`; renderCrumbs(); $('#bar').innerHTML = ''; $('#selbar').classList.remove('on'); $('#gear').hidden = true;
   const v = $('#view'); v.innerHTML = ''; v.append(waitBox());
   ML.cfg = await api(`${MAIL_API}/config`).catch(fail); if (!ML.cfg) return;
+  const f = ML.cfg.features || {};
+  if (!ML.tab || !mlTabList().some(([id]) => id === ML.tab)) ML.tab = f.overview ? 'overview' : 'custom';
   mlTabs();
   mlOpen(ML.tab);
 }
 
+function mlTabList() {
+  const f = (ML.cfg && ML.cfg.features) || {};
+  return [f.overview && ['overview', mt('tab.overview')], f.followup && ['followup', mt('tab.followup')], ['custom', mt('tab.custom')],
+    f.newsletter && ['newsletter', mt('tab.newsletter')], ['sent', mt('tab.sent')]].filter(Boolean);
+}
+
 function mlTabs() {
-  const tabs = [['custom', mt('tab.custom')], ['sent', mt('tab.sent')]];
+  const tabs = mlTabList();
   $('#tabs').innerHTML = '';
   for (const [id, label] of tabs) $('#tabs').append(h('div', { class: `tab ${ML.tab === id ? 'on' : ''}`, 'data-tab': id, onclick: () => mlOpen(id) }, h('span', { class: 'nm' }, label)));
 }
@@ -122,7 +172,7 @@ function mlOpen(tab) {
   $$('#tabs .tab').forEach(e => e.classList.toggle('on', e.dataset.tab === tab));
   const v = $('#view'); v.innerHTML = '';
   const sc = h('div', { class: 'scroll' }); v.append(sc);
-  if (tab === 'sent') mlSent(sc); else mlCustom(sc);
+  ({ sent: mlSent, overview: mlOverview, followup: mlFollowup, newsletter: mlNewsletter }[tab] || mlCustom)(sc);
 }
 
 /* ── Custom ──────────────────────────────────────────────────────────────────────────────────── */
@@ -367,4 +417,182 @@ async function mlLoadSent(p, quiet) {
       mlTd(when(r.when)),
       mlTd(r.checked_at ? when(r.checked_at) : h('span', { class: 'muted' }, mt('s.never')),
         r.send_error || r.check_error ? h('div', { style: 'color:var(--bad);font-size:var(--fs-xs)' }, r.send_error || r.check_error) : null)))));
+}
+
+/* ── Overview (zwerk) ────────────────────────────────────────────────────────────────────────── */
+async function mlOverview(sc) {
+  sc.append(mlP(mt('o.intro')));
+  const d = await api(`${MAIL_API}/overview`).catch(fail); if (!d) return;
+  const c = d.customers || {}; const l = d.ledger || {};
+  const card = (k, v) => h('div', { class: 'chip', style: 'padding:8px 12px;font-size:var(--fs-sm)' }, `${k} `, h('b', {}, String(v ?? '—')));
+  sc.append(mlRow(card(mt('o.clients'), c.clients), card(mt('o.with_email'), c.with_email), card(mt('o.good'), c.good_customer), card(mt('o.mail_sent'), c.mail_sent),
+    card(mt('o.ledger'), l.total), card(mt('o.repairs'), l.pending_repairs), card(mt('o.last_send'), (l.last_send || '—').replace('T', ' ')),
+    card(mt('o.queue'), (d.queue || {}).total)));
+  const panel = (title, heads, rows) => h('div', { style: 'flex:1 1 280px;min-width:260px' }, mlH(title), mlTable(heads, rows));
+  const wrap = h('div', { style: 'display:flex;gap:24px;flex-wrap:wrap;max-width:1100px' });
+  wrap.append(
+    panel(mt('o.kinds'), ['', 'n'], (c.order_kinds || []).map(x => h('tr', {}, mlTd(x.value || mt('o.empty')), mlTd(String(x.n))))),
+    panel(mt('o.years'), ['', 'n'], (c.purchases_by_year || []).map(x => h('tr', {}, mlTd(x.year || mt('o.empty')), mlTd(String(x.n))))),
+    panel(mt('o.matrix'), ['good_customer', 'mail_sent', 'n'], (c.matrix || []).map(x => h('tr', {}, mlTd(String(x.good_customer)), mlTd(String(x.mail_sent)), mlTd(String(x.n))))));
+  sc.append(wrap, mlRow(card(mt('o.dups'), c.duplicate_emails)));
+}
+
+/* ── Follow-up (zwerk) ───────────────────────────────────────────────────────────────────────── */
+function mlFollowup(sc) {
+  const rule = h('div', { class: 'mono', style: 'font-size:var(--fs-sm);max-width:900px;margin:4px 0 10px;padding:8px;border:1px solid var(--line);border-radius:var(--radius)' });
+  const counts = h('span', {}); const status = mlHint(); const last = mlHint();
+  const off = !ML.cfg.send_enabled;
+  const sendBtn = h('button', { class: 'btn primary', disabled: off, onclick: () => mlFuSendOrStop(sendBtn, status, last, body) }, mt('f.send'));
+  const testTo = h('input', { class: 'inp', type: 'email', placeholder: 'test@example.com', style: 'max-width:230px', value: ML.cfg.followup_test_to || '' });
+  const testBtn = h('button', { class: 'btn', disabled: off, onclick: async () => {
+    const to = testTo.value.trim(); if (!mlValid(to)) { toast(mt('c.bad_to'), 'warn'); return; }
+    const r = await api(`${MAIL_API}/followup/test`, { body: { to } }).catch(fail); if (!r) return;
+    if (r.ok) { ML.cfg.followup_test_to = to; toast(mt('c.test_ok', { to })); } else toast(r.unknown ? mt('c.test_unknown', { to }) : r.error, r.unknown ? 'warn' : 'err');
+  } }, mt('f.test'));
+  const filter = h('input', { class: 'inp', placeholder: mt('f.filter'), style: 'max-width:300px', value: ML.fq || '' });
+  let deb; filter.oninput = () => { clearTimeout(deb); deb = setTimeout(() => { ML.fq = filter.value; mlFuLoad(body); }, 250); };
+  const body = h('div', {}); body._rule = rule; body._counts = counts; body._limit = mlHint();
+  sc.append(mlP(mt('f.intro')), h('div', {}, h('b', {}, mt('f.rule'))), rule,
+    off ? h('p', { style: 'color:var(--warn);margin:8px 0' }, mt('c.send_off', { env: ML.cfg.send_env })) : null,
+    mlRow(sendBtn, body._limit, status), mlRow(last), mlRow(mlHint(mt('f.test_to')), testTo, testBtn),
+    mlRow(filter, counts, h('a', { class: 'btn sm', href: `${MAIL_API}/followup.csv`, download: '' }, mt('f.csv')), h('button', { class: 'btn sm', onclick: () => mlFuLoad(body) }, mt('c.reload'))),
+    body, mlFuTemplateEditor());
+  mlFuLoad(body);
+  mlFuWatch(sendBtn, status, last, body, true);
+}
+
+async function mlFuLoad(body) {
+  const d = await api(`${MAIL_API}/followup?q=${encodeURIComponent(ML.fq || '')}`).catch(fail); if (!d) return;
+  body._rule.textContent = d.rule;
+  body._limit.textContent = mt('f.limit', { n: d.cfg?.daily_limit ?? '?' });
+  ML.fuLimit = d.cfg?.daily_limit;
+  body._counts.innerHTML = '';
+  body._counts.append(h('span', { class: 'chip' }, mt('f.due', { n: d.total })), ' ', h('span', { class: 'chip' }, mt('f.near', { n: d.near_miss })));
+  body.innerHTML = '';
+  if (!d.total) { body.append(h('div', { class: 'empty-state' }, mt('f.empty'))); return; }
+  if (!d.count) { body.append(h('div', { class: 'empty-state' }, mt('f.none_match'))); return; }
+  const rows = d.rows.map(r => {
+    const hand = h('input', { type: 'checkbox', title: mt('f.col.hand') });
+    hand.onchange = async () => {
+      if (!(await ask(mt('f.hand_q', { name: r.name || r.email }), mt('f.col.hand')))) { hand.checked = false; return; }
+      const x = await api(`${MAIL_API}/followup/manual`, { body: { order_id: r.order_id } }).catch(fail);
+      if (x) { toast(x.message); mlFuLoad(body); } else hand.checked = false;
+    };
+    const copy = h('button', { class: 'btn sm', onclick: async () => { try { await navigator.clipboard.writeText(r.email); toast(mt('f.copied')); } catch { /* no clipboard */ } } }, mt('f.copy'));
+    return h('tr', {}, mlTd(hand), mlTd(r.name || '—', h('div', { class: 'muted mono', style: 'font-size:var(--fs-xs)' }, `#${r.order_id}`)),
+      mlTd(r.email, ' ', copy), mlTd(r.kunden_nr || ''), mlTd(r.sale_date), mlTd(String(r.days_since)), mlTd((r.order_kinds || []).join(', ')));
+  });
+  body.append(mlTable([mt('f.col.hand'), mt('f.col.name'), mt('f.col.email'), mt('f.col.no'), mt('f.col.sale'), mt('f.col.days'), mt('f.col.kinds')], rows));
+}
+
+async function mlFuSendOrStop(btn, status, last, body) {
+  if (btn.dataset.running === '1') { await api(`${MAIL_API}/followup/stop`, { body: {} }).catch(fail); status.textContent = mt('c.stopping'); return; }
+  if (!(await ask(mt('f.confirm', { n: ML.fuLimit ?? '?' }), mt('f.send'), false))) return;
+  const r = await api(`${MAIL_API}/followup/send`, { body: {} }).catch(fail); if (!r) return;
+  toast(mt('f.started'));
+  mlFuWatch(btn, status, last, body, false);
+}
+
+async function mlFuWatch(btn, status, last, body, quiet) {
+  clearTimeout(ML.poll);
+  const s = await fetch(`${MAIL_API}/followup/status`).then(x => (x.ok ? x.json() : null)).catch(() => null);
+  if (!btn.isConnected) return;
+  if (s?.running) {
+    btn.dataset.running = '1'; btn.disabled = false; btn.textContent = mt('f.stop'); btn.classList.remove('primary'); btn.classList.add('danger');
+    if (!status.textContent.startsWith(mt('c.stopping'))) status.textContent = mt('c.running');
+    ML.poll = setTimeout(() => mlFuWatch(btn, status, last, body, false), 1200); return;
+  }
+  const was = btn.dataset.running === '1';
+  btn.dataset.running = ''; btn.textContent = mt('f.send'); btn.classList.add('primary'); btn.classList.remove('danger'); btn.disabled = !ML.cfg.send_enabled;
+  status.textContent = '';
+  const l = s?.last;
+  last.textContent = l ? (l.error ? `${mt('f.never')}: ${l.error}` : mt('f.last', { at: (s.finished_at || '').replace('T', ' '), sent: l.sent || 0, failed: l.failed || 0, unknown: l.unknown || 0, skipped: l.skipped || 0, queued: l.queued || 0 })) : mt('f.never');
+  last.title = (l?.results || []).map(x => `${x.status} ${x.name || ''} <${x.email}>${x.error ? ` — ${x.error}` : ''}`).join('\n');
+  if (was) await mlFuLoad(body);
+}
+
+function mlFuTemplateEditor() {
+  const box = h('div', {});
+  const sel = h('select', { class: 'inp', style: 'max-width:200px' });
+  const hint = mlHint(); const st = mlHint();
+  const text = h('textarea', { class: 'inp', spellcheck: 'false', style: 'width:100%;max-width:820px;height:340px;font:var(--fs-sm)/1.55 var(--font-mono)' });
+  const prev = h('div', {});
+  const load = async name => {
+    const r = await api(`${MAIL_API}/followup/templates?name=${encodeURIComponent(name || 'de')}`).catch(fail); if (!r) return;
+    sel.innerHTML = ''; for (const n of r.names) sel.append(h('option', { value: n, selected: n === r.name }, n));
+    text.value = r.text; hint.textContent = r.prev_text ? mt('c.tpl_prev', { n: r.prev_text.length }) : '';
+  };
+  sel.onchange = () => load(sel.value);
+  const save = h('button', { class: 'btn', onclick: async () => {
+    const r = await api(`${MAIL_API}/followup/templates/${encodeURIComponent(sel.value)}`, { body: { text: text.value } }).catch(fail); if (!r) return;
+    st.textContent = mt('c.tpl_saved', { name: r.name }); await load(r.name);
+  } }, mt('f.tpl_save'));
+  const pv = h('button', { class: 'btn', onclick: async () => {
+    const r = await api(`${MAIL_API}/followup/preview?template=${encodeURIComponent(sel.value)}`).catch(fail); if (!r) return;
+    prev.innerHTML = ''; prev.append(h('div', { style: 'max-width:820px;border-top:1px solid var(--line);padding:8px 0' }, h('div', {}, h('b', {}, r.subject)),
+      h('pre', { style: 'white-space:pre-wrap;font:var(--fs-sm2)/1.55 var(--font-sans, inherit);margin:10px 0 0' }, r.text)));
+  } }, mt('f.preview'));
+  box.append(mlH(mt('f.tpl')), mlP(mt('f.tpl_hint')), mlRow(mlHint(mt('f.variant')), sel, hint), text, mlRow(save, pv, st), prev);
+  load('de');
+  return box;
+}
+
+/* ── Newsletter (both) ───────────────────────────────────────────────────────────────────────── */
+async function mlNewsletter(sc) {
+  sc.append(mlP(mt('n.intro')));
+  const d = await api(`${MAIL_API}/newsletter`).catch(fail); if (!d) return;
+  const subs = d.subscribers || {};
+  const chips = h('div', {});
+  if (!subs.configured) chips.append(h('div', { class: 'empty-state' }, mt('n.none')));
+  else {
+    chips.append(mlRow(...Object.entries(subs.counts || {}).map(([k, v]) => h('span', { class: 'chip' }, `${k} `, h('b', {}, String(v))))));
+    if ((subs.samples || []).length) chips.append(h('details', { style: 'margin:4px 0 10px' }, h('summary', { style: 'cursor:pointer' }, mt('n.samples')),
+      h('ul', { style: 'margin:6px 0' }, subs.samples.map(x => h('li', {}, x.name ? `${x.name} <${x.email}>` : x.email)))));
+  }
+  const brief = h('textarea', { class: 'inp', style: 'width:100%;max-width:820px;height:110px' });
+  const wst = mlHint();
+  const process = h('button', { class: 'btn primary', disabled: !d.writer_configured, title: d.writer_configured ? '' : mt('n.no_writer') }, mt('n.process'));
+  const text = h('textarea', { class: 'inp', spellcheck: 'true', style: 'width:100%;max-width:820px;height:320px;font:var(--fs-sm2)/1.55 var(--font-sans, inherit)' });
+  const chars = mlHint(); const tdot = mlHint();
+  const upd = () => { chars.textContent = mt('n.chars', { n: text.value.length }); };
+  text.oninput = upd;
+  const setTpl = t => { tdot.textContent = t?.saved ? `● ${mt('n.tpl_dot')}${t.saved_at ? ` (${String(t.saved_at).replace('T', ' ')})` : ''}` : `○ ${mt('n.tpl_none')}`; };
+  if (d.template?.saved) text.value = d.template.text; upd(); setTpl(d.template);
+  const save = h('button', { class: 'btn', onclick: async () => {
+    const r = await api(`${MAIL_API}/newsletter/template`, { body: { text: text.value } }).catch(fail); if (!r) return;
+    toast(mt('n.saved')); setTpl({ saved: true, saved_at: r.saved_at });
+  } }, mt('n.save'));
+  const frame = h('div', { style: 'max-width:680px;border:1px solid var(--line);border-radius:var(--radius);padding:4px;background:#fff;color:#111' });
+  const pv = h('button', { class: 'btn', onclick: async () => {
+    const r = await api(`${MAIL_API}/newsletter/preview`, { body: { text: text.value } }).catch(fail); if (!r) return;
+    const f = h('iframe', { sandbox: '', style: 'width:100%;height:420px;border:0' }); f.srcdoc = r.html; frame.innerHTML = ''; frame.append(f);
+  } }, mt('f.preview'));
+  const hist = mlHint(mt('n.history', { n: d.history_count || 0 }));
+  const send = h('button', { class: 'btn', onclick: async () => {
+    if (!text.value.trim()) { toast(mt('n.empty'), 'warn'); return; }
+    const r = await api(`${MAIL_API}/newsletter/send`, { body: { text: text.value } }).catch(fail); if (!r) return;
+    toast(mt('n.logged')); hist.textContent = mt('n.history', { n: (d.history_count = (d.history_count || 0) + 1) });
+  } }, mt('n.send_btn'));
+  const pollWriter = async () => {
+    clearTimeout(ML.nlPoll);
+    const w = await fetch(`${MAIL_API}/newsletter/writer`).then(x => (x.ok ? x.json() : null)).catch(() => null);
+    if (!process.isConnected || !w) return;
+    if (w.state === 'running') { wst.textContent = mt('n.writing'); process.disabled = true; ML.nlPoll = setTimeout(pollWriter, 3000); return; }
+    process.disabled = !d.writer_configured;
+    if (w.state === 'done' && ML.nlWaiting) { text.value = w.text || ''; upd(); wst.textContent = mt('n.chars', { n: w.chars || 0 }); }
+    else if (w.state === 'error' && ML.nlWaiting) { wst.textContent = w.error || 'error'; toast(w.error || 'error', 'err'); }
+    ML.nlWaiting = false;
+  };
+  process.onclick = async () => {
+    if (!brief.value.trim()) { toast(mt('n.empty'), 'warn'); return; }
+    const r = await api(`${MAIL_API}/newsletter/generate`, { body: { brief: brief.value } }).catch(fail); if (!r) return;
+    ML.nlWaiting = true; pollWriter();
+  };
+  sc.append(mlH(`${mt('n.subs')}: ${subs.subscribed || 0}`), chips,
+    mlH(mt('n.brief')), brief, mlRow(process, d.writer_configured ? null : mlHint(mt('n.no_writer')), wst),
+    mlH(mt('n.editor')), text, mlRow(chars, tdot, save),
+    mlH(mt('n.preview')), mlRow(pv), frame,
+    mlH(mt('n.send')), mlRow(send, mlHint(`→ ${subs.subscribed || 0}`), hist),
+    mlH(mt('n.open_rate')), h('p', {}, h('b', {}, '0 %')));
+  pollWriter();
 }

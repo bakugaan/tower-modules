@@ -557,11 +557,15 @@ pub fn ledger_counts(c: &Connection) -> Result<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::testutil;
     use crate::transport::FakeTransport;
     use std::sync::Mutex;
+
+    pub fn order(order_id: i64, date: &str, client_id: i64, email: &str) -> FollowupOrder {
+        o(order_id, date, client_id, true, false, email)
+    }
 
     /// An in-memory host: orders + clients, records writebacks.
     #[derive(Default)]
