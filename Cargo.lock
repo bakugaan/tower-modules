@@ -222,7 +222,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "mod-mail"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "axum",
@@ -971,8 +971,8 @@ dependencies = [
 
 [[package]]
 name = "tower-core"
-version = "0.7.7"
-source = "git+file:///home/julian/projects/tower-core?tag=v0.7.7#62c0c1d41fdf8e2427ebbabf068e664651dc3e8e"
+version = "0.7.8"
+source = "git+file:///home/julian/projects/tower-core?tag=v0.7.8#734ef5198a027f5c871f1469c460143478837cac"
 dependencies = [
  "anyhow",
  "axum",
