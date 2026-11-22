@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "mod-mail"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "anyhow",
  "axum",
@@ -971,8 +971,8 @@ dependencies = [
 
 [[package]]
 name = "tower-core"
-version = "0.8.3"
-source = "git+file:///home/julian/projects/tower-core?tag=v0.8.3#34b000a58831f437492a191b96753d25ff63e34a"
+version = "0.8.4"
+source = "git+file:///home/julian/projects/tower-core?tag=v0.8.4#ed4472c372e22d55da980a92f6a0740b1a7cb850"
 dependencies = [
  "anyhow",
  "axum",
