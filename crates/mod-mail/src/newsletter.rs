@@ -391,7 +391,12 @@ pub fn check(c: &Connection, inst: &MailInstance, d: &Draft) -> Result<Value> {
     let addrs: Vec<&str> = rl.list.iter().map(|(e, _)| e.as_str()).collect();
     let digest = sha(&json!({"key": key, "identity": ident.key, "from": ident.from, "text": sample.text, "subject": sample.subject, "to": addrs}).to_string());
     let reff = format!("nl-{key}");
-    let already: i64 = c.query_row("SELECT COUNT(*) FROM mail_send WHERE kind = 'newsletter' AND ref = ?", [&reff], |r| r.get(0))?;
+    let done: std::collections::HashSet<String> = c
+        .prepare("SELECT recipient_key FROM mail_send WHERE kind = 'newsletter' AND ref = ?")?
+        .query_map([&reff], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    // only addresses still on the list count (an address that opted out after its mail is not "to skip")
+    let already = addrs.iter().filter(|a| done.contains(&format!("nl:{a}"))).count() as i64;
     Ok(json!({"ok": true, "digest": digest, "content_key": key, "recipients": addrs.len(), "already_sent": already, "to_send": (addrs.len() as i64 - already).max(0),
               "excluded": rl.excluded, "identity": ident.key, "from": ident.from, "subject": sample.subject, "html": sample.html,
               "first": addrs.iter().take(5).collect::<Vec<_>>()}))
@@ -827,6 +832,10 @@ mod tests {
         let r = run_campaign(&t.db, &inst, &f2, &d, ck["digest"].as_str().unwrap(), "philip", Duration::ZERO).unwrap();
         assert_eq!((r["unknown"].as_i64(), r["state"].as_str(), r["skipped"].as_i64()), (Some(1), Some("error"), Some(1)), "{r}");
         assert_eq!(t.db.read(|c| check(c, &inst, &d)).unwrap()["to_send"].as_i64(), Some(1), "an unknown outcome keeps its claim (no second mail)");
+        // an address that opts out after its mail leaves the list and the skip count alike
+        t.db.write(|c| unsub_set(c, "anna@x.de", false, "philip", None)).unwrap();
+        let ck = t.db.read(|c| check(c, &inst, &d)).unwrap();
+        assert_eq!((ck["recipients"].as_i64(), ck["already_sent"].as_i64(), ck["to_send"].as_i64()), (Some(2), Some(1), Some(1)), "{ck}");
         // sending off → refused, nothing sent
         let off = testutil::zeitwerk();
         assert!(send_test(&t.db, &off, &f2, &d, "me@example.com").unwrap_err().to_string().contains("switched off"));
