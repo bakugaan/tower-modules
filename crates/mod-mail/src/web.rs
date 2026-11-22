@@ -24,7 +24,10 @@
 //!   · POST /followup/repair
 //! (feature overview) GET /overview
 //! (feature newsletter) GET /newsletter · GET|POST /newsletter/template · POST /newsletter/generate {brief}
-//!   · GET /newsletter/writer · POST /newsletter/preview {text} · POST /newsletter/send {text} (local log only)
+//!   · GET /newsletter/writer · POST /newsletter/preview {subject?, text} · POST /newsletter/subject {subject}
+//!   · POST /newsletter/check {subject, text, identity?} → digest · POST /newsletter/test {to, subject, text}
+//!   · POST /newsletter/send {subject, text, identity?, digest} (real send to the list, detached)
+//!   · GET /newsletter/status · POST /newsletter/stop · POST /newsletter/unsub {email, remove?, note?}
 
 use crate::followup::{self, RunReq};
 use crate::newsletter;
@@ -606,18 +609,100 @@ async fn nl_writer(State(s): State<St>) -> R {
     Ok(Json(v))
 }
 
-async fn nl_preview(State(s): State<St>, h: HeaderMap, body: Bytes) -> R {
-    nl_on(&s)?;
-    let data = json_body(&h, &body)?;
-    Ok(Json(newsletter::preview(s.inst.lang, data["text"].as_str().unwrap_or(""))))
+fn nl_draft(data: &Value) -> newsletter::Draft {
+    let g = |k: &str| data[k].as_str().unwrap_or("").to_string();
+    newsletter::Draft { subject: g("subject"), text: g("text"), identity: data["identity"].as_str().map(str::to_string).filter(|s| !s.trim().is_empty()) }
 }
 
-async fn nl_send(State(s): State<St>, h: HeaderMap, body: Bytes) -> R {
+fn nl_code(e: ApiError) -> ApiError {
+    if e.1.contains("switched off") {
+        ApiError(StatusCode::FORBIDDEN, e.1)
+    } else if e.1.contains("stale") || e.1.contains("in progress") || e.1.contains("no recipients") || e.1.contains("keine Empfänger") {
+        ApiError(StatusCode::CONFLICT, e.1)
+    } else {
+        e
+    }
+}
+
+async fn nl_preview(State(s): State<St>, h: HeaderMap, body: Bytes) -> R {
+    nl_on(&s)?;
+    let d = nl_draft(&json_body(&h, &body)?);
+    let st = s.clone();
+    blocking(move || st.host.db.read(|c| newsletter::preview(c, &st.inst, &d))).await.map(Json)
+}
+
+async fn nl_subject_save(State(s): State<St>, h: HeaderMap, body: Bytes) -> R {
     nl_on(&s)?;
     let data = json_body(&h, &body)?;
-    let text = data["text"].as_str().unwrap_or("").to_string();
+    let subject = data["subject"].as_str().unwrap_or("").to_string();
     let st = s.clone();
-    blocking(move || st.host.db.write(|c| newsletter::log_send(c, &st.inst, &text))).await.map(Json)
+    blocking(move || st.host.db.write(|c| newsletter::save_subject(c, &subject))).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// The confirmation step: recipient count, exclusions, rendered mail and the digest the send must carry.
+async fn nl_check(State(s): State<St>, h: HeaderMap, body: Bytes) -> R {
+    nl_on(&s)?;
+    let d = nl_draft(&json_body(&h, &body)?);
+    let st = s.clone();
+    let mut v = blocking(move || st.host.db.read(|c| newsletter::check(c, &st.inst, &d))).await?;
+    v["send_enabled"] = json!(s.inst.send_enabled());
+    Ok(Json(v))
+}
+
+async fn nl_test(State(s): State<St>, h: HeaderMap, body: Bytes) -> R {
+    nl_on(&s)?;
+    let data = json_body(&h, &body)?;
+    let d = nl_draft(&data);
+    let to = data["to"].as_str().unwrap_or("").to_string();
+    let st = s.clone();
+    blocking(move || newsletter::send_test(&st.host.db, &st.inst, st.transport.as_ref(), &d, &to)).await.map(Json).map_err(nl_code)
+}
+
+/// Start the real send (detached; the page polls /newsletter/status). Needs the digest from /newsletter/check.
+async fn nl_send(State(s): State<St>, Extension(u): Extension<User>, h: HeaderMap, body: Bytes) -> R {
+    nl_on(&s)?;
+    let data = json_body(&h, &body)?;
+    let d = nl_draft(&data);
+    let digest = data["digest"].as_str().unwrap_or("").to_string();
+    let st = s.clone();
+    let (d2, g2) = (d.clone(), digest.clone());
+    let ck = blocking(move || newsletter::precheck(&st.host.db, &st.inst, &d2, &g2)).await.map_err(nl_code)?;
+    let st = s.clone();
+    let actor = u.name.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = newsletter::run_campaign(&st.host.db, &st.inst, st.transport.as_ref(), &d, &digest, &actor, send::PACE) {
+            tracing::warn!("mail: newsletter run failed: {e:#}");
+        }
+        st.host.emit("mail_send", &[], crate::ID, None);
+    });
+    Ok(Json(json!({"ok": true, "started": true, "recipients": ck["recipients"], "to_send": ck["to_send"]})))
+}
+
+async fn nl_status(State(s): State<St>) -> R {
+    nl_on(&s)?;
+    let st = s.clone();
+    let mut v = blocking(move || st.host.db.read(|c| store::run_status(c, newsletter::KIND))).await?;
+    v["ok"] = json!(true);
+    Ok(Json(v))
+}
+
+async fn nl_stop(State(s): State<St>) -> R {
+    nl_on(&s)?;
+    let st = s.clone();
+    blocking(move || newsletter::request_stop(&st.host.db)).await?;
+    Ok(Json(json!({"ok": true, "stopping": true})))
+}
+
+/// `{email, remove?, note?}` — add or drop a local opt-out.
+async fn nl_unsub(State(s): State<St>, Extension(u): Extension<User>, h: HeaderMap, body: Bytes) -> R {
+    nl_on(&s)?;
+    let data = json_body(&h, &body)?;
+    let email = data["email"].as_str().unwrap_or("").to_string();
+    let remove = data["remove"].as_bool().unwrap_or(false);
+    let note = data["note"].as_str().map(str::to_string);
+    let st = s.clone();
+    blocking(move || st.host.db.write(|c| newsletter::unsub_set(c, &email, remove, &u.name, note.as_deref()))).await.map(Json)
 }
 
 /// The router (relative paths; the kernel nests it at `/api/m/mail`). Starts the auto-recheck task when a
@@ -672,7 +757,13 @@ pub fn router(st: St) -> Router {
         .route("/newsletter/generate", post(nl_generate))
         .route("/newsletter/writer", get(nl_writer))
         .route("/newsletter/preview", post(nl_preview))
+        .route("/newsletter/subject", post(nl_subject_save))
+        .route("/newsletter/check", post(nl_check))
+        .route("/newsletter/test", post(nl_test))
         .route("/newsletter/send", post(nl_send))
+        .route("/newsletter/status", get(nl_status))
+        .route("/newsletter/stop", post(nl_stop))
+        .route("/newsletter/unsub", post(nl_unsub))
         .route_layer(axum::middleware::from_fn_with_state(st.clone(), gate))
         .with_state(st)
 }
@@ -816,9 +907,9 @@ mod tests {
         assert_eq!((nl["subscribers"]["configured"].as_bool(), nl["writer_configured"].as_bool()), (Some(false), Some(false)));
         let (s, _) = call(&r, "POST", "/newsletter/generate", Some(json!({"brief": "x"}))).await;
         assert_eq!(s, StatusCode::CONFLICT, "no writer configured");
-        let (s, v) = call(&r, "POST", "/newsletter/send", Some(json!({"text": "Hallo"}))).await;
-        assert_eq!((s, v["sent"].as_bool()), (StatusCode::OK, Some(false)));
-        assert_eq!(f.sent_count(), 2, "newsletter never reaches the transport");
+        let (s, _) = call(&r, "POST", "/newsletter/send", Some(json!({"subject": "Hallo", "text": "Hallo", "digest": "x"}))).await;
+        assert_eq!(s, StatusCode::CONFLICT, "no recipient list configured → nothing to send");
+        assert_eq!(f.sent_count(), 2);
         // allow-list: the Zeitwerk instance is Philip's only
         let req = Request::builder().uri("/config").extension(User { name: "artur".into(), csrf: String::new() }).body(Body::empty()).unwrap();
         assert_eq!(r.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);

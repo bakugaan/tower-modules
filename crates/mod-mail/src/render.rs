@@ -186,7 +186,7 @@ pub fn review_block(body: &str, keep: bool) -> String {
     b.replace("[[review]]", "").replace("[[/review]]", "")
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#x27;")
 }
 

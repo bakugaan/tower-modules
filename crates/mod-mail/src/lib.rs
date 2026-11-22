@@ -37,7 +37,10 @@ pub const ID: &str = "mail";
 /// Permission a user needs for the Mail page.
 pub const PERMISSION: &str = "mail";
 
-pub const MIGRATIONS: &[Migration] = &[Migration { name: "001_init", sql: include_str!("../migrations/001_init.sql") }];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration { name: "001_init", sql: include_str!("../migrations/001_init.sql") },
+    Migration { name: "002_newsletter_send", sql: include_str!("../migrations/002_newsletter_send.sql") },
+];
 
 /// UI + server-text language of an instance (ADR 0018).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -364,7 +367,7 @@ mod tests {
     fn module_shape() {
         let m = MailModule::with_transport(testutil::zeitwerk(), Arc::new(FakeTransport::new()));
         assert_eq!((m.id(), m.permission()), ("mail", Some("mail")));
-        assert_eq!(m.migrations().len(), 1);
+        assert_eq!(m.migrations().len(), 2);
         let names: Vec<_> = m.mcp_tools().iter().map(|t| t.name).collect();
         assert_eq!(names, vec!["mail_draft", "mail_preview", "mail_send", "mail_test", "mail_status", "mail_sent_out"]);
         for t in m.mcp_tools() {
