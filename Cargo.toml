@@ -4,7 +4,7 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
-version = "0.1.26"
+version = "0.1.27"
 
 # Shared modules for the tower apps (zwerk, TriebWerk). Each crate depends on the kernel by the SAME tag the
 # apps use (today v0.7.2 — re-check `grep tower-core ~/projects/{zwerk,triebwerk}/Cargo.toml` before bumping),
