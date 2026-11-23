@@ -1,0 +1,20 @@
+[package]
+name = "mod-repos"
+edition.workspace = true
+version.workspace = true
+description = "Shared tower module: the repositories behind the app — version tooltip on the sidebar badge, overview + git history in the wiki (one instance per app)"
+
+[features]
+# `web` (default, via the app's server) pulls the axum routes. No tables, no MCP tools.
+default = ["web"]
+web = ["dep:axum", "tower-core/web"]
+
+[dependencies]
+anyhow.workspace = true
+axum = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+# module contract (ADR 0006 / 0016): the kernel only — never an app crate, never another module crate
+tower-core.workspace = true
