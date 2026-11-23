@@ -42,38 +42,39 @@ use tower_core::{Db, now};
 use tower_files::Store;
 
 use crate::graph::{Job, build_graph};
+use crate::{LabEnv, LabInstance};
 
 /// The systemd unit hosting ComfyUI (user unit, managed via `systemctl --user`).
 pub const UNIT: &str = "zwerk-comfyui.service";
 
-/// The unit actually driven: [`UNIT`], overridable for sandbox tests only (`ZWERK_LAB_UNIT`).
-pub fn unit() -> String {
-    std::env::var("ZWERK_LAB_UNIT").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| UNIT.into())
+/// The unit actually driven: [`UNIT`], overridable per instance (`<PREFIX>_LAB_UNIT`) for sandbox tests.
+pub fn unit(env: LabEnv) -> String {
+    env.var("LAB_UNIT").filter(|s| !s.is_empty()).unwrap_or_else(|| UNIT.into())
 }
 
-/// Queue mode switch (ZWERK_LAB_QUEUE=on in zwerk.service's env).
-pub fn queue_on() -> bool {
-    std::env::var("ZWERK_LAB_QUEUE").is_ok_and(|v| v == "on")
+/// Queue mode switch (`<PREFIX>_LAB_QUEUE=on` in the app's service env).
+pub fn queue_on(env: LabEnv) -> bool {
+    env.on("LAB_QUEUE")
 }
 
-/// Base URL of the queue daemon (`TOWER_QUEUE_URL`, default 127.0.0.1:8799).
+/// Base URL of the queue daemon (`TOWER_QUEUE_URL`, default 127.0.0.1:8799) — shared by every app.
 pub fn queue_base() -> String {
     std::env::var("TOWER_QUEUE_URL").unwrap_or_else(|_| tower_queue::DEFAULT_URL.into())
 }
 
-/// ComfyUI base (loopback). Overridable for tests only.
-pub fn comfy_base() -> String {
-    std::env::var("ZWERK_LAB_COMFY").unwrap_or_else(|_| "http://127.0.0.1:8188".into())
+/// ComfyUI base (loopback). Overridable per instance (`<PREFIX>_LAB_COMFY`).
+pub fn comfy_base(env: LabEnv) -> String {
+    env.var("LAB_COMFY").unwrap_or_else(|| "http://127.0.0.1:8188".into())
 }
 
-/// Strata (the local chat model) base. Overridable for tests only.
-pub fn strata_base() -> String {
-    std::env::var("ZWERK_LAB_STRATA").unwrap_or_else(|_| "http://127.0.0.1:8080".into())
+/// Strata (the local chat model) base. Overridable per instance (`<PREFIX>_LAB_STRATA`).
+pub fn strata_base(env: LabEnv) -> String {
+    env.var("LAB_STRATA").unwrap_or_else(|| "http://127.0.0.1:8080".into())
 }
 
-/// Is the engine feature switched on for this process? (ZWERK_LAB=on in zwerk.service's env.)
-pub fn enabled() -> bool {
-    std::env::var("ZWERK_LAB").is_ok_and(|v| v == "on")
+/// Is the engine feature switched on for this instance? (`<PREFIX>_LAB=on` in the app's service env.)
+pub fn enabled(env: LabEnv) -> bool {
+    env.on("LAB")
 }
 
 /// All loop timings in one place. Production = [`Config::live`]; tests use millisecond values so the
@@ -107,10 +108,12 @@ pub struct Config {
     pub queue_renew: Duration,
     /// Running-step TTL sent with the job; renewals keep it alive.
     pub queue_ttl_s: u64,
+    /// This instance's env switches (ADR 0026 §5) — read once here, carried through the loop.
+    pub env: LabEnv,
 }
 
 impl Config {
-    pub fn live() -> Self {
+    pub fn live(env: LabEnv) -> Self {
         Config {
             poll: Duration::from_secs(2),
             history_poll: Duration::from_secs(1),
@@ -119,13 +122,14 @@ impl Config {
             idle_stop: Duration::from_secs(15 * 60),
             retry_backoff: Duration::from_secs(30),
             max_ram_retries: 3,
-            // sandbox tests only: ZWERK_LAB_MIN_RAM_GB (the live value is 36)
-            min_ram_gb: std::env::var("ZWERK_LAB_MIN_RAM_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(36.0),
-            queue: queue_on(),
+            // sandbox tests only: <PREFIX>_LAB_MIN_RAM_GB (the live value is 36)
+            min_ram_gb: env.var("LAB_MIN_RAM_GB").and_then(|v| v.parse().ok()).unwrap_or(36.0),
+            queue: queue_on(env),
             queue_wait: Duration::from_secs(5),
             queue_max_wait: Duration::from_secs(30 * 60),
             queue_renew: Duration::from_secs(20),
             queue_ttl_s: 120,
+            env,
         }
     }
 }
@@ -223,13 +227,13 @@ async fn drop_lease(engine: &Arc<dyn Engine>, lease: Option<u64>) {
 /// puts it ahead of the waiting run, so a re-armed lease (Strata reloaded while the run still waits) is
 /// admitted at once and its hook fires for the run again. It claims no device: Strata's memory is real
 /// usage the daemon already sees via nvidia-smi / MemAvailable.
-pub fn strata_lease(ttl_s: u64) -> tower_queue::NewLease {
+pub fn strata_lease(ttl_s: u64, env: LabEnv) -> tower_queue::NewLease {
     tower_queue::NewLease {
         holder: STRATA_HOLDER.into(),
         needs: tower_queue::Needs { lanes: vec![LANE.into()], ..Default::default() },
         ttl_s: Some(ttl_s),
         // wait=100 stays under the daemon's 120 s hook timeout
-        hook: Some(tower_queue::Hook { url: format!("{}/unload?wait=100", strata_base()), method: "POST".into(), body: Some(json!({})), drop_on_ok: true }),
+        hook: Some(tower_queue::Hook { url: format!("{}/unload?wait=100", strata_base(env)), method: "POST".into(), body: Some(json!({})), drop_on_ok: true }),
         priority: 1,
         wait_s: None,
     }
@@ -242,7 +246,7 @@ async fn admit(db: &Arc<Db>, engine: &Arc<dyn Engine>, cfg: &Config, id: i64, wa
     use tower_queue::{NewJob, State};
     let mut lease = None;
     if engine.strata_loaded().await {
-        match engine.q_acquire(strata_lease(cfg.queue_ttl_s)).await {
+        match engine.q_acquire(strata_lease(cfg.queue_ttl_s, cfg.env)).await {
             Ok(it) => lease = Some(it.id),
             Err(e) => return Admit::Fallback(format!("Strata-Lease: {e}")),
         }
@@ -316,7 +320,7 @@ async fn admit(db: &Arc<Db>, engine: &Arc<dyn Engine>, cfg: &Config, id: i64, wa
         }
         // Strata reloaded (Hindsight, ~10 s after an unload) while the run still waits: re-arm the hook.
         if !lease_live && engine.strata_loaded().await {
-            if let Ok(it) = engine.q_acquire(strata_lease(cfg.queue_ttl_s)).await {
+            if let Ok(it) = engine.q_acquire(strata_lease(cfg.queue_ttl_s, cfg.env)).await {
                 tracing::info!("lab run {id}: Chat-Modell wieder geladen — Strata-Lease {} neu", it.id);
                 lease = Some(it.id);
             }
@@ -584,23 +588,24 @@ pub fn shared_client() -> &'static reqwest::Client {
 }
 
 /// GET /system_stats with a 2 s budget (used by the worker and by GET /status).
-pub async fn comfy_stats(client: &reqwest::Client) -> Option<Value> {
-    client.get(format!("{}/system_stats", comfy_base())).timeout(Duration::from_secs(2)).send().await.ok()?.json().await.ok()
+pub async fn comfy_stats(client: &reqwest::Client, env: LabEnv) -> Option<Value> {
+    client.get(format!("{}/system_stats", comfy_base(env))).timeout(Duration::from_secs(2)).send().await.ok()?.json().await.ok()
 }
 
 /// The real engine: loopback HTTP + `systemctl --user` + /proc/meminfo (+ tower-queued in queue mode).
 pub struct LiveEngine {
     http: reqwest::Client,
     queue: tower_queue::http_client::nonblocking::Client,
+    env: LabEnv,
 }
 
 impl LiveEngine {
-    pub fn new() -> Self {
-        LiveEngine { http: shared_client().clone(), queue: tower_queue::http_client::nonblocking::Client::new(&queue_base()) }
+    pub fn new(env: LabEnv) -> Self {
+        LiveEngine { http: shared_client().clone(), queue: tower_queue::http_client::nonblocking::Client::new(&queue_base()), env }
     }
 
-    async fn systemctl(sub: &str) {
-        let u = unit();
+    async fn systemctl(env: LabEnv, sub: &str) {
+        let u = unit(env);
         match tokio::process::Command::new("systemctl").args(["--user", sub, &u]).output().await {
             Ok(o) if o.status.success() => {}
             Ok(o) => tracing::warn!("systemctl --user {sub} {u}: {}", String::from_utf8_lossy(&o.stderr).trim()),
@@ -619,16 +624,13 @@ async fn q_raw<T: serde::de::DeserializeOwned>(base: &str, method: &str, path: &
     serde_json::from_slice(&b).map_err(|e| ClientError::Protocol(e.to_string()).into())
 }
 
-impl Default for LiveEngine {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+// `LiveEngine` has no `Default`: it needs the app's env prefix (`LabEnv`), which only the instance
+// knows — there is deliberately no app-neutral fallback (ADR 0026 §5).
 
 impl Engine for LiveEngine {
     fn strata_unload(&self) -> DynFuture<Unload> {
         let http = self.http.clone();
-        let base = strata_base();
+        let base = strata_base(self.env);
         Box::pin(async move {
             // wait=180: Strata's own unload waits for a running ComfyUI job; the client waits longer.
             let url = format!("{base}/unload?wait=180");
@@ -660,15 +662,18 @@ impl Engine for LiveEngine {
     }
 
     fn unit_start(&self) -> DynFuture<()> {
-        Box::pin(async { Self::systemctl("start").await })
+        let env = self.env;
+        Box::pin(async move { Self::systemctl(env, "start").await })
     }
     fn unit_stop(&self) -> DynFuture<()> {
-        Box::pin(async { Self::systemctl("stop").await })
+        let env = self.env;
+        Box::pin(async move { Self::systemctl(env, "stop").await })
     }
     fn unit_active(&self) -> DynFuture<bool> {
-        Box::pin(async {
+        let env = self.env;
+        Box::pin(async move {
             tokio::process::Command::new("systemctl")
-                .args(["--user", "is-active", "--quiet", &unit()])
+                .args(["--user", "is-active", "--quiet", &unit(env)])
                 .output()
                 .await
                 .map(|o| o.status.success())
@@ -677,14 +682,16 @@ impl Engine for LiveEngine {
     }
     fn comfy_up(&self) -> DynFuture<bool> {
         let http = self.http.clone();
-        Box::pin(async move { comfy_stats(&http).await.is_some() })
+        let env = self.env;
+        Box::pin(async move { comfy_stats(&http, env).await.is_some() })
     }
     fn upload_image(&self, name: String, bytes: Vec<u8>) -> DynFuture<anyhow::Result<String>> {
         let http = self.http.clone();
+        let base = comfy_base(self.env);
         Box::pin(async move {
             let part = reqwest::multipart::Part::bytes(bytes).file_name(name).mime_str("image/png")?;
             let form = reqwest::multipart::Form::new().part("image", part).text("overwrite", "true");
-            let r = http.post(format!("{}/upload/image", comfy_base())).timeout(Duration::from_secs(60)).multipart(form).send().await?;
+            let r = http.post(format!("{base}/upload/image")).timeout(Duration::from_secs(60)).multipart(form).send().await?;
             let status = r.status();
             let body: Value = r.json().await.map_err(|e| anyhow::anyhow!("upload/image ({status}): invalid json: {e}"))?;
             if !status.is_success() {
@@ -699,8 +706,9 @@ impl Engine for LiveEngine {
     }
     fn queue_prompt(&self, graph: Value) -> DynFuture<anyhow::Result<String>> {
         let http = self.http.clone();
+        let base = comfy_base(self.env);
         Box::pin(async move {
-            let r = http.post(format!("{}/prompt", comfy_base())).timeout(Duration::from_secs(30)).json(&json!({"prompt": graph, "client_id": "zwerk-lab"})).send().await?;
+            let r = http.post(format!("{base}/prompt")).timeout(Duration::from_secs(30)).json(&json!({"prompt": graph, "client_id": "zwerk-lab"})).send().await?;
             let status = r.status();
             let body: Value = r.json().await.map_err(|e| anyhow::anyhow!("prompt ({status}): invalid json: {e}"))?;
             if !status.is_success() {
@@ -712,16 +720,18 @@ impl Engine for LiveEngine {
     }
     fn history(&self, prompt_id: String) -> DynFuture<anyhow::Result<Option<HistoryOk>>> {
         let http = self.http.clone();
+        let base = comfy_base(self.env);
         Box::pin(async move {
-            let body: Value = http.get(format!("{}/history/{prompt_id}", comfy_base())).timeout(Duration::from_secs(10)).send().await?.json().await?;
+            let body: Value = http.get(format!("{base}/history/{prompt_id}")).timeout(Duration::from_secs(10)).send().await?.json().await?;
             Ok(parse_history(&body, &prompt_id))
         })
     }
     fn view(&self, filename: String, subfolder: String, kind: String) -> DynFuture<anyhow::Result<Vec<u8>>> {
         let http = self.http.clone();
+        let base = comfy_base(self.env);
         Box::pin(async move {
             let r = http
-                .get(format!("{}/view", comfy_base()))
+                .get(format!("{base}/view"))
                 .query(&[("filename", filename.as_str()), ("subfolder", subfolder.as_str()), ("type", kind.as_str())])
                 .timeout(Duration::from_secs(30))
                 .send()
@@ -732,8 +742,9 @@ impl Engine for LiveEngine {
     }
     fn interrupt(&self) -> DynFuture<()> {
         let http = self.http.clone();
+        let base = comfy_base(self.env);
         Box::pin(async move {
-            let _ = http.post(format!("{}/interrupt", comfy_base())).timeout(Duration::from_secs(5)).json(&json!({})).send().await;
+            let _ = http.post(format!("{base}/interrupt")).timeout(Duration::from_secs(5)).json(&json!({})).send().await;
         })
     }
     fn sleep(&self, d: Duration) -> DynFuture<()> {
@@ -742,8 +753,9 @@ impl Engine for LiveEngine {
 
     fn strata_loaded(&self) -> DynFuture<bool> {
         let http = self.http.clone();
+        let base = strata_base(self.env);
         Box::pin(async move {
-            let Ok(r) = http.get(format!("{}/health", strata_base())).timeout(Duration::from_secs(3)).send().await else { return false };
+            let Ok(r) = http.get(format!("{base}/health")).timeout(Duration::from_secs(3)).send().await else { return false };
             r.json::<Value>().await.is_ok_and(|v| v["loaded"].as_bool() == Some(true))
         })
     }
@@ -787,15 +799,16 @@ impl Engine for LiveEngine {
 
 // ── the loop ───────────────────────────────────────────────────────────────────────────────────────
 
-/// Spawn the worker — called once from `routes()`, only when ZWERK_LAB=on.
-pub fn spawn(db: Arc<Db>, data: PathBuf) {
+/// Spawn the worker — called once from `routes()`, only when the instance's `<PREFIX>_LAB=on`.
+pub fn spawn(db: Arc<Db>, data: PathBuf, inst: &LabInstance) {
+    let env = inst.env();
     tokio::spawn(async move {
-        run_loop(db, data, Arc::new(LiveEngine::new()), Config::live()).await;
+        run_loop(db, data, Arc::new(LiveEngine::new(env)), Config::live(env)).await;
     });
 }
 
 pub async fn run_loop(db: Arc<Db>, data: PathBuf, engine: Arc<dyn Engine>, cfg: Config) {
-    tracing::info!("lab worker an (Engine {} · Strata {})", comfy_base(), strata_base());
+    tracing::info!("lab worker an (Engine {} · Strata {})", comfy_base(cfg.env), strata_base(cfg.env));
     let _ = startup_reset(&db);
     let _ = crate::runs::heartbeat(&db);
     let mut backoff: HashMap<i64, Instant> = HashMap::new();
@@ -1343,6 +1356,7 @@ mod tests {
             queue_max_wait: Duration::from_secs(5),
             queue_renew: Duration::from_millis(5),
             queue_ttl_s: 120,
+            env: crate::LabEnv::new("ZWERK"),
         }
     }
 

@@ -33,6 +33,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration { name: "001_lab_runs", sql: include_str!("../migrations/001_lab_runs.sql") },
     Migration { name: "002_lab_runs_deleted", sql: include_str!("../migrations/002_lab_runs_deleted.sql") },
     Migration { name: "003_lab_tools", sql: include_str!("../migrations/003_lab_tools.sql") },
+    Migration { name: "004_lab_subject", sql: include_str!("../migrations/004_lab_subject.sql") },
 ];
 
 /// The one button: it opens the module's cockpit (UI handler key = action id `lab`). The cockpit UI and
@@ -72,12 +73,51 @@ pub const ROW_ACTIONS: &[RowAction] = &[RowAction {
 mod mcp;
 pub use mcp::tools as mcp_tools;
 
+/// The env switches one app instance reads (ADR 0026 §5). Every variable is `<PREFIX>_LAB…`, so each
+/// app configures its own engine side by side: zwerk passes `ZWERK` (reproducing today's exact names
+/// `ZWERK_LAB`, `ZWERK_LAB_QUEUE`, `ZWERK_LAB_UNIT`, `ZWERK_LAB_COMFY`, `ZWERK_LAB_STRATA`,
+/// `ZWERK_LAB_MIN_RAM_GB`), TriebWerk passes `TW` (`TW_LAB`, …). Nothing in the crate names an app.
+#[derive(Debug, Clone, Copy)]
+pub struct LabEnv {
+    /// The app's env-var prefix; the full name is `<PREFIX>_<suffix>` (suffix e.g. `LAB`, `LAB_UNIT`).
+    pub prefix: &'static str,
+}
+
+impl LabEnv {
+    pub const fn new(prefix: &'static str) -> Self {
+        LabEnv { prefix }
+    }
+    /// The full variable name for one switch: `name("LAB")` → `ZWERK_LAB`.
+    pub fn name(&self, suffix: &str) -> String {
+        format!("{}_{}", self.prefix, suffix)
+    }
+    /// The switch's value, if the process environment carries it.
+    pub fn var(&self, suffix: &str) -> Option<String> {
+        std::env::var(self.name(suffix)).ok()
+    }
+    /// Is this switch set to `on`?
+    pub fn on(&self, suffix: &str) -> bool {
+        self.var(suffix).is_some_and(|v| v == "on")
+    }
+}
+
 /// The app's configuration of the module (ADR 0026 §5: one crate, one **instance** per app). The app
-/// passes its own name so the registry route and the UI serve that app's tool set and labels.
+/// passes its own name so the registry route and the UI serve that app's tool set and labels, and the
+/// env prefix it reads so the engine switches are its own ([`LabEnv`]).
 #[derive(Debug, Clone)]
 pub struct LabInstance {
     /// The app's name (e.g. `zwerk`, `triebwerk`); the `/tools` route defaults to this app's tools.
     pub app: &'static str,
+    /// Env-var prefix of this instance's engine switches (`ZWERK` for zwerk, `TW` for TriebWerk) —
+    /// see [`LabEnv`]. All of the crate's lab env flags come from here, never a hardcoded app name.
+    pub env_prefix: &'static str,
+}
+
+impl LabInstance {
+    /// This instance's env switches.
+    pub fn env(&self) -> LabEnv {
+        LabEnv::new(self.env_prefix)
+    }
 }
 
 /// The module: `LabModule::new(LabInstance { app })` in each app's server (and MCP module list).
@@ -103,10 +143,10 @@ impl Module for LabModule {
     }
     /// Mounted at `/api/m/lab` (auth + CSRF like every core route). Also the mount hook: it runs the
     /// startup reset (rows left `running` by a crash → `error`, always) and spawns the lab worker —
-    /// only when the environment carries `ZWERK_LAB=on`.
+    /// only when the environment carries this instance's `<PREFIX>_LAB=on`.
     #[cfg(feature = "web")]
     fn routes(&self, host: std::sync::Arc<tower_core::module::Host>) -> Option<axum::Router> {
-        Some(web::routes(host, self.inst.app))
+        Some(web::routes(host, self.inst.clone()))
     }
     fn row_actions(&self) -> &'static [RowAction] {
         ROW_ACTIONS
@@ -123,8 +163,29 @@ impl Module for LabModule {
 /// any thread. The crate owns no domain tables, so this is all its tests need — no app crate involved.
 #[doc(hidden)]
 pub fn test_init() {
-    let mods: Vec<std::sync::Arc<dyn Module>> = vec![std::sync::Arc::new(LabModule::new(LabInstance { app: "zwerk" }))];
+    let mods: Vec<std::sync::Arc<dyn Module>> = vec![std::sync::Arc::new(LabModule::new(LabInstance { app: "zwerk", env_prefix: "ZWERK" }))];
     tower_core::module::init_registry(&mods).unwrap();
+}
+
+#[cfg(test)]
+mod instance_tests {
+    use super::*;
+
+    /// The per-app env prefix may not rename a single live switch: the zwerk instance must keep
+    /// resolving exactly today's variable names (ADR 0026 §5). (`ZWERK_GOLDEN_WRITE`, the golden
+    /// harness's own flag, is unrelated and stays as-is.)
+    #[test]
+    fn zwerk_instance_keeps_todays_env_var_names() {
+        let zwerk = LabInstance { app: "zwerk", env_prefix: "ZWERK" };
+        let env = zwerk.env();
+        for suffix in ["LAB", "LAB_QUEUE", "LAB_UNIT", "LAB_COMFY", "LAB_STRATA", "LAB_MIN_RAM_GB"] {
+            assert_eq!(env.name(suffix), format!("ZWERK_{suffix}"));
+        }
+        // a second app derives its own names from its own prefix — no app name is baked into the crate
+        let tw = LabInstance { app: "triebwerk", env_prefix: "TW" };
+        assert_eq!(tw.env().name("LAB"), "TW_LAB");
+        assert_eq!(tw.env().name("LAB_QUEUE"), "TW_LAB_QUEUE");
+    }
 }
 
 #[cfg(feature = "web")]
@@ -146,7 +207,7 @@ mod web {
 
     use crate::runs::{self, NewRun};
     use crate::worker;
-    use crate::ACTOR;
+    use crate::{ACTOR, LabEnv, LabInstance};
 
     type S = State<Arc<Host>>;
     type R<T> = Result<T, ApiError>;
@@ -164,16 +225,17 @@ mod web {
     }
 
     /// Routes relative to `/api/m/lab`. The mount hook (ADR 0006, like the image-import watcher):
-    /// startup reset always; the worker only when `ZWERK_LAB=on`.
-    pub fn routes(host: Arc<Host>, app: &'static str) -> Router {
+    /// startup reset always; the worker only when this instance's `<PREFIX>_LAB=on`.
+    pub fn routes(host: Arc<Host>, inst: Arc<LabInstance>) -> Router {
+        let env = inst.env();
         if let Err(e) = worker::startup_reset(&host.db) {
             tracing::warn!("lab: Start-Reset fehlgeschlagen: {e:#}");
         }
-        if worker::enabled() {
-            worker::spawn(host.db.clone(), host.data.clone());
-            tracing::info!("lab: Arbeiter gestartet (ZWERK_LAB=on)");
+        if worker::enabled(env) {
+            worker::spawn(host.db.clone(), host.data.clone(), &inst);
+            tracing::info!("lab: Arbeiter gestartet ({} = on)", env.name("LAB"));
         } else {
-            tracing::info!("lab: Engine aus (ZWERK_LAB != on) — Läufe werden nicht angenommen");
+            tracing::info!("lab: Engine aus ({} != on) — Läufe werden nicht angenommen", env.name("LAB"));
         }
         Router::new()
             .route("/tools", get(tools_list))
@@ -190,7 +252,7 @@ mod web {
             .route("/product/{artikel_no}", get(product_ref))
             .route("/transform", post(transform))
             .route("/info", get(info))
-            .layer(Extension(app))
+            .layer(Extension(inst))
             .with_state(host)
     }
 
@@ -244,8 +306,8 @@ mod web {
 
     // ── GET /status — works (and never starts anything) while disabled ──────────────────────────────
 
-    async fn unit_state() -> String {
-        match tokio::process::Command::new("systemctl").args(["--user", "is-active", &worker::unit()]).output().await {
+    async fn unit_state(env: LabEnv) -> String {
+        match tokio::process::Command::new("systemctl").args(["--user", "is-active", &worker::unit(env)]).output().await {
             Ok(o) => {
                 let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
                 if s.is_empty() { "unknown".into() } else { s }
@@ -254,7 +316,8 @@ mod web {
         }
     }
 
-    async fn status(State(h): S) -> R<Json<Value>> {
+    async fn status(State(h): S, Extension(inst): Extension<Arc<LabInstance>>) -> R<Json<Value>> {
+        let env = inst.env();
         let db = h.db.clone();
         let (pending, running, alive) = join(
             tokio::task::spawn_blocking(move || -> anyhow::Result<(i64, i64, bool)> {
@@ -264,9 +327,9 @@ mod web {
             }),
         )
         .await??;
-        let mut body = json!({"enabled": worker::enabled(), "unit": unit_state().await, "comfy_up": false, "pending": pending, "running": running, "worker_alive": alive});
+        let mut body = json!({"enabled": worker::enabled(env), "unit": unit_state(env).await, "comfy_up": false, "pending": pending, "running": running, "worker_alive": alive});
         // 2 s budget (comfy_stats); when the engine is down the fields simply stay absent.
-        if let Some(st) = worker::comfy_stats(worker::shared_client()).await {
+        if let Some(st) = worker::comfy_stats(worker::shared_client(), env).await {
             if let Some(dev) = st["devices"].get(0) {
                 let gb = |k: &str| dev[k].as_f64().map(|v| (v / 1_073_741_824.0 * 10.0).round() / 10.0);
                 body["comfy_up"] = json!(true);
@@ -283,8 +346,8 @@ mod web {
     /// The tool registry for this app: id, i18n label key, params, backend. Read-only and available
     /// while the engine is off (the registry is static). An app renders `label_key` in its own language;
     /// `?app=` may name another app, but defaults to this instance's app (ADR 0026 §5).
-    async fn tools_list(Extension(default_app): Extension<&'static str>, Q(q): Q<ToolsQ>) -> R<Json<Value>> {
-        let app = q.app.as_deref().unwrap_or(default_app);
+    async fn tools_list(Extension(inst): Extension<Arc<LabInstance>>, Q(q): Q<ToolsQ>) -> R<Json<Value>> {
+        let app = q.app.as_deref().unwrap_or(inst.app);
         let tools: Vec<Value> = crate::tools::for_app(app)
             .into_iter()
             .map(|t| {
@@ -337,8 +400,8 @@ mod web {
         mirror_clean: bool,
     }
 
-    async fn create_run(State(h): S, Extension(u): Extension<User>, Json(b): Json<RunIn>) -> R<Json<Value>> {
-        if !worker::enabled() {
+    async fn create_run(State(h): S, Extension(u): Extension<User>, Extension(inst): Extension<Arc<LabInstance>>, Json(b): Json<RunIn>) -> R<Json<Value>> {
+        if !worker::enabled(inst.env()) {
             return Err(off());
         }
         let req = NewRun {
@@ -399,14 +462,14 @@ mod web {
 
     // ── POST /runs/{id}/cancel ──────────────────────────────────────────────────────────────────────
 
-    async fn cancel_run(State(h): S, Path(id): Path<i64>) -> R<Json<Value>> {
+    async fn cancel_run(State(h): S, Path(id): Path<i64>, Extension(inst): Extension<Arc<LabInstance>>) -> R<Json<Value>> {
         let db = h.db.clone();
         let prev = join(tokio::task::spawn_blocking(move || runs::cancel_pending(&db, id))).await??;
         if prev == "running" {
             // A running row: the route interrupts ComfyUI itself (best effort; the worker may already
             // be past the prompt) and marks the row — the worker notices on its next status poll and
             // lets go without writing done.
-            let _ = worker::shared_client().post(format!("{}/interrupt", worker::comfy_base())).timeout(Duration::from_secs(3)).json(&json!({})).send().await;
+            let _ = worker::shared_client().post(format!("{}/interrupt", worker::comfy_base(inst.env()))).timeout(Duration::from_secs(3)).json(&json!({})).send().await;
             let db2 = h.db.clone();
             join(
                 tokio::task::spawn_blocking(move || {
