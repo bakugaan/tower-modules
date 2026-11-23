@@ -292,7 +292,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "mod-lab"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "anyhow",
  "axum",
@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "mod-mail"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "anyhow",
  "axum",
@@ -882,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "mod-repos"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "anyhow",
  "axum",
@@ -1105,7 +1105,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1625,8 +1625,8 @@ dependencies = [
 
 [[package]]
 name = "tower-core"
-version = "0.8.7"
-source = "git+file:///home/julian/projects/tower-core?tag=v0.8.7#ba79adb38609f02fdce3ee293160d6ed5b0bcafc"
+version = "0.8.8"
+source = "git+file:///home/julian/projects/tower-core?tag=v0.8.8#afa0e0eb47d0625d8feb52a072d3eda89cc2f82c"
 dependencies = [
  "anyhow",
  "axum",
@@ -1640,8 +1640,8 @@ dependencies = [
 
 [[package]]
 name = "tower-files"
-version = "0.8.7"
-source = "git+file:///home/julian/projects/tower-core?tag=v0.8.7#ba79adb38609f02fdce3ee293160d6ed5b0bcafc"
+version = "0.8.8"
+source = "git+file:///home/julian/projects/tower-core?tag=v0.8.8#afa0e0eb47d0625d8feb52a072d3eda89cc2f82c"
 dependencies = [
  "anyhow",
  "chrono",
