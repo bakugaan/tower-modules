@@ -1049,7 +1049,9 @@
     // a page-shaped cockpit sits on the module page (#lab) the shell already pushed — don't touch the hash
     if (!st.upload) { if (reuse) history.replaceState({ zwlab: 1 }, '', '#lab=' + nr); else history.pushState({ zwlab: 1 }, '', '#lab=' + nr); }
     document.addEventListener('keydown', escKey);
-    setMode(st.tool);
+    // build the tool tabs now: when the /tools fetch landed before this cockpit opened (the normal case
+    // after any navigation), its late rebuildTabs() call found no cockpit and the tab strip stayed empty
+    rebuildTabs();   // also runs setMode(st.tool)
     paintSwatch();
     paintSources();
     paintStage();
