@@ -1,0 +1,625 @@
+//! mod-lab — 🎨 Image Lab: FLUX 3 Image Klein editing through ComfyUI (Freisteller / Bearbeiten / Umfärben).
+//!
+//! The ComfyUI graph builder (a 1:1 port of the hermes-web Image Lab workflow, proved against golden
+//! JSON), the run queue over the module's own tables, the apply side (attach the output to a product /
+//! create a colour variant), the five MCP tools, the axum routes under `/api/m/lab`, and the single
+//! background [`worker`] that feeds ComfyUI one job at a time. The engine is off unless the server
+//! environment carries this app's lab env var (`ZWERK_LAB=on` in zwerk): then routes() runs the startup
+//! reset and spawns the worker; until then nothing here calls :8188, :8080 or systemctl.
+//!
+//! One crate, one instance per app (ADR 0026): the engine is shared, so nothing here may name an app or
+//! its tables. Every tool is a [`tools::LabTool`] in the registry — a stable id plus an i18n label key
+//! (never a UI literal) — and the run row stores that id. TriebWerk serves the same crate under its own
+//! env var and its own labels.
+//!
+//! Recipe: zwerk-doc/platform/new-module.md · contract: zwerk-doc/platform/module-contract.md ·
+//! decision: zwerk-doc/decisions/0026-two-lab-entities-shared-engine-and-tool-registry.md.
+
+pub mod graph;
+pub mod runs;
+pub mod tools;
+#[cfg(feature = "web")]
+pub mod worker;
+
+use tower_core::module::{ActionKind, ActionScope, McpTool, Module, RowAction};
+use tower_core::Migration;
+
+/// Stable module id: URL segment `/api/m/lab`, `_migrations.module`, `zw.registerModule({id})`.
+pub const ID: &str = "lab";
+/// Audit-log actor of writes this module makes on its own (the MCP tools write as the session actor).
+pub const ACTOR: &str = "lab";
+
+const MIGRATIONS: &[Migration] = &[
+    Migration { name: "001_lab_runs", sql: include_str!("../migrations/001_lab_runs.sql") },
+    Migration { name: "002_lab_runs_deleted", sql: include_str!("../migrations/002_lab_runs_deleted.sql") },
+    Migration { name: "003_lab_tools", sql: include_str!("../migrations/003_lab_tools.sql") },
+];
+
+/// The one button: it opens the module's cockpit (UI handler key = action id `lab`). The cockpit UI and
+/// its routes land in the next chunk, so this is `ui`, not `route`.
+pub const ROW_ACTIONS: &[RowAction] = &[RowAction {
+    id: "lab",
+    module: ID,
+    entity: "products",
+    scope: ActionScope::Row,
+    icon: "🎨",
+    label: "Image Lab",
+    title: "Bildbearbeitung für dieses Produkt",
+    kind: ActionKind::Ui,
+    target: "lab-open",
+    permission: None,
+    visible_if: Some("live"),
+    group: false,
+    hidden: false, params: &[],
+}, RowAction {
+    // table selection → one cockpit whose source strip holds the cover thumbnail of each selected
+    // product; clicking a thumbnail makes that product the active one (UI handler key `lab-set`).
+    id: "lab-set",
+    module: ID,
+    entity: "products",
+    scope: ActionScope::Selection,
+    icon: "🎨",
+    label: "Image Lab ({n})",
+    title: "Die ausgewählten Produkte im Image Lab öffnen (Titelbilder)",
+    kind: ActionKind::Ui,
+    target: "lab-open-set",
+    permission: None,
+    visible_if: Some("live"),
+    group: false,
+    hidden: false, params: &[],
+}];
+
+mod mcp;
+pub use mcp::tools as mcp_tools;
+
+pub struct LabModule;
+
+impl Module for LabModule {
+    fn id(&self) -> &'static str {
+        ID
+    }
+    fn label(&self) -> &'static str {
+        "Image Lab"
+    }
+    fn migrations(&self) -> &'static [Migration] {
+        MIGRATIONS
+    }
+    /// Mounted at `/api/m/lab` (auth + CSRF like every core route). Also the mount hook: it runs the
+    /// startup reset (rows left `running` by a crash → `error`, always) and spawns the lab worker —
+    /// only when the environment carries `ZWERK_LAB=on`.
+    #[cfg(feature = "web")]
+    fn routes(&self, host: std::sync::Arc<tower_core::module::Host>) -> Option<axum::Router> {
+        Some(web::routes(host))
+    }
+    fn row_actions(&self) -> &'static [RowAction] {
+        ROW_ACTIONS
+    }
+    fn mcp_tools(&self) -> Vec<McpTool> {
+        mcp::tools()
+    }
+    fn ui_js(&self) -> Option<&'static str> {
+        Some(include_str!("../ui/lab.js"))
+    }
+}
+
+/// Test helper: register this module alone (its migrations then run inside `Db::open`), idempotent and
+/// any thread. The crate owns no domain tables, so this is all its tests need — no app crate involved.
+#[doc(hidden)]
+pub fn test_init() {
+    let mods: Vec<std::sync::Arc<dyn Module>> = vec![std::sync::Arc::new(LabModule)];
+    tower_core::module::init_registry(&mods).unwrap();
+}
+
+#[cfg(feature = "web")]
+mod web {
+    use axum::extract::{Multipart, Path, Query as Q, State};
+    use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
+    use axum::http::StatusCode;
+    use axum::response::Response;
+    use axum::routing::{delete, get, post};
+    use axum::{Extension, Json, Router};
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tower_core::module::web::{ApiError, User};
+    use tower_core::module::Host;
+
+    use crate::runs::{self, NewRun};
+    use crate::worker;
+    use crate::ACTOR;
+
+    type S = State<Arc<Host>>;
+    type R<T> = Result<T, ApiError>;
+
+    fn off() -> ApiError {
+        ApiError(StatusCode::SERVICE_UNAVAILABLE, "Image Lab ist aus".into())
+    }
+
+    /// Default tool when a request names none: the first registered entry (`freisteller`, the old `nobg`).
+    fn default_tool() -> String { crate::tools::TOOLS[0].id.to_string() }
+
+    /// Await a spawn_blocking handle; JoinError → 500-ish error row.
+    async fn join<T>(h: tokio::task::JoinHandle<T>) -> R<T> {
+        h.await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("lab-task abgestürzt: {e}")))
+    }
+
+    /// Routes relative to `/api/m/lab`. The mount hook (ADR 0006, like the image-import watcher):
+    /// startup reset always; the worker only when `ZWERK_LAB=on`.
+    pub fn routes(host: Arc<Host>) -> Router {
+        if let Err(e) = worker::startup_reset(&host.db) {
+            tracing::warn!("lab: Start-Reset fehlgeschlagen: {e:#}");
+        }
+        if worker::enabled() {
+            worker::spawn(host.db.clone(), host.data.clone());
+            tracing::info!("lab: Arbeiter gestartet (ZWERK_LAB=on)");
+        } else {
+            tracing::info!("lab: Engine aus (ZWERK_LAB != on) — Läufe werden nicht angenommen");
+        }
+        Router::new()
+            .route("/tools", get(tools_list))
+            .route("/status", get(status))
+            .route("/runs", get(list_runs).post(create_run))
+            .route("/runs/{id}", delete(delete_run))
+            .route("/runs/{id}/restore", post(restore_run))
+            .route("/runs/{id}/cancel", post(cancel_run))
+            .route("/runs/{id}/apply", post(apply_run))
+            .route("/runs/{id}/new-product", post(new_product_run))
+            .route("/apply-many", post(apply_many))
+            .route("/view/{id}", get(view))
+            .route("/upload", post(upload))
+            .route("/product/{artikel_no}", get(product_ref))
+            .route("/transform", post(transform))
+            .route("/info", get(info))
+            .with_state(host)
+    }
+
+    // ── POST /transform — instant local edit (mirror); works while the engine is off ────────────────
+
+    #[derive(Deserialize)]
+    struct TransformIn {
+        artikel_no: i64,
+        op: String,
+        #[serde(default)]
+        image: i64,
+        upload_sha: Option<String>,
+        run_id: Option<i64>,
+        /// several product images at once (0.8.14) → one flip run each, one group
+        images: Option<Vec<i64>>,
+    }
+
+    async fn transform(State(h): S, Extension(u): Extension<User>, Json(b): Json<TransformIn>) -> R<Json<Value>> {
+        let db = h.db.clone();
+        let data = h.data.clone();
+        let actor = u.name.clone();
+        if let Some(images) = b.images.filter(|v| v.len() > 1) {
+            let group = runs::new_group();
+            let ids = join(tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<i64>> {
+                // mirrors are cheap: fail-fast on the first bad position before anything was written
+                let reqs: Vec<_> = images.iter().map(|&i| runs::TransformReq { artikel_no: b.artikel_no, op: b.op.clone(), image: i, group: Some(group.clone()), ..Default::default() }).collect();
+                reqs.iter().map(|r| runs::transform(&db, &data, r, &actor)).collect()
+            }))
+            .await??;
+            return Ok(Json(json!({"run_id": ids[0], "run_ids": ids})));
+        }
+        let req = runs::TransformReq { artikel_no: b.artikel_no, op: b.op, image: b.image, upload_sha: b.upload_sha, run_id: b.run_id, group: None };
+        let run_id = join(tokio::task::spawn_blocking(move || runs::transform(&db, &data, &req, &actor))).await??;
+        Ok(Json(json!({"run_id": run_id})))
+    }
+
+    // ── GET /info?sha=… | ?run=… — pixel size + data size of what the stage shows ───────────────────
+
+    #[derive(Deserialize)]
+    struct InfoQ {
+        sha: Option<String>,
+        run: Option<i64>,
+    }
+
+    async fn info(State(h): S, Q(q): Q<InfoQ>) -> R<Json<Value>> {
+        let db = h.db.clone();
+        let data = h.data.clone();
+        let v = join(tokio::task::spawn_blocking(move || runs::info(&db, &data, q.sha.as_deref(), q.run))).await??;
+        Ok(Json(v))
+    }
+
+    // ── GET /status — works (and never starts anything) while disabled ──────────────────────────────
+
+    async fn unit_state() -> String {
+        match tokio::process::Command::new("systemctl").args(["--user", "is-active", &worker::unit()]).output().await {
+            Ok(o) => {
+                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if s.is_empty() { "unknown".into() } else { s }
+            }
+            Err(_) => "unknown".into(),
+        }
+    }
+
+    async fn status(State(h): S) -> R<Json<Value>> {
+        let db = h.db.clone();
+        let (pending, running, alive) = join(
+            tokio::task::spawn_blocking(move || -> anyhow::Result<(i64, i64, bool)> {
+                let p: i64 = db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM lab_runs WHERE status = 'pending'", [], |r| r.get(0))?))?;
+                let r: i64 = db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM lab_runs WHERE status = 'running'", [], |r| r.get(0))?))?;
+                Ok((p, r, runs::worker_alive(&db)?))
+            }),
+        )
+        .await??;
+        let mut body = json!({"enabled": worker::enabled(), "unit": unit_state().await, "comfy_up": false, "pending": pending, "running": running, "worker_alive": alive});
+        // 2 s budget (comfy_stats); when the engine is down the fields simply stay absent.
+        if let Some(st) = worker::comfy_stats(worker::shared_client()).await {
+            if let Some(dev) = st["devices"].get(0) {
+                let gb = |k: &str| dev[k].as_f64().map(|v| (v / 1_073_741_824.0 * 10.0).round() / 10.0);
+                body["comfy_up"] = json!(true);
+                body["device"] = dev["name"].clone();
+                body["vram_free_gb"] = json!(gb("vram_free"));
+                body["vram_total_gb"] = json!(gb("vram_total"));
+            }
+        }
+        Ok(Json(body))
+    }
+
+    // ── GET /tools — the registry, so the UI's tabs/labels come from the crate (ADR 0026) ──────────
+
+    /// The tool registry for this app: id, i18n label key, params, backend. Read-only and available
+    /// while the engine is off (the registry is static). An app renders `label_key` in its own language
+    /// and names itself with `?app=` (default `zwerk`, the first app wired to this module).
+    async fn tools_list(Q(q): Q<ToolsQ>) -> R<Json<Value>> {
+        let app = q.app.as_deref().unwrap_or("zwerk");
+        let tools: Vec<Value> = crate::tools::for_app(app)
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "label_key": t.label_key,
+                    "params": t.params,
+                    "apps": t.apps,
+                    "backend": match t.backend {
+                        crate::tools::LabBackend::Graph => "graph",
+                        crate::tools::LabBackend::Process => "process",
+                    },
+                })
+            })
+            .collect();
+        Ok(Json(json!({ "tools": tools })))
+    }
+
+    // ── queue: POST /runs · GET /runs ───────────────────────────────────────────────────────────────
+
+    #[derive(Deserialize)]
+    struct ToolsQ {
+        /// Which app's tool set to return (`zwerk` by default).
+        app: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct RunIn {
+        artikel_no: i64,
+        /// Registry tool id; the legacy `mode` key is still accepted (old clients/rows).
+        #[serde(default = "default_tool", alias = "mode")]
+        tool: String,
+        #[serde(default)]
+        image: i64,
+        prompt: Option<String>,
+        target: Option<String>,
+        value: Option<String>,
+        extra: Option<String>,
+        hex: Option<String>,
+        steps: Option<u32>,
+        seed: Option<u64>,
+        bbox: Option<Vec<i64>>,
+        upload_sha: Option<String>,
+        from_run: Option<i64>,
+        /// several product images at once (0.8.14): one run each, one group, one queue card
+        images: Option<Vec<i64>>,
+        #[serde(default)]
+        no_wheels: bool,
+        #[serde(default)]
+        mirror_clean: bool,
+    }
+
+    async fn create_run(State(h): S, Extension(u): Extension<User>, Json(b): Json<RunIn>) -> R<Json<Value>> {
+        if !worker::enabled() {
+            return Err(off());
+        }
+        let req = NewRun {
+            artikel_no: b.artikel_no,
+            tool: b.tool,
+            image: b.image,
+            prompt: b.prompt,
+            target: b.target,
+            value: b.value,
+            extra: b.extra,
+            hex: b.hex,
+            steps: b.steps,
+            seed: b.seed,
+            bbox: b.bbox,
+            upload_sha: b.upload_sha,
+            from_run: b.from_run,
+            group: None,
+            no_wheels: b.no_wheels,
+            mirror_clean: b.mirror_clean,
+        };
+        let db = h.db.clone();
+        let actor = u.name.clone();
+        if let Some(images) = b.images.filter(|v| v.len() > 1) {
+            let (group, ids, queue_position) = join(tokio::task::spawn_blocking(move || runs::enqueue_many(&db, &req, &images, &actor))).await??;
+            return Ok(Json(json!({"run_id": ids[0], "run_ids": ids, "group": group, "queue_position": queue_position})));
+        }
+        let (run_id, queue_position) = join(tokio::task::spawn_blocking(move || runs::enqueue(&db, &req, &actor))).await??;
+        Ok(Json(json!({"run_id": run_id, "queue_position": queue_position})))
+    }
+
+    #[derive(Deserialize)]
+    struct ListQ {
+        artikel_no: Option<i64>,
+        limit: Option<i64>,
+    }
+
+    async fn list_runs(State(h): S, Q(q): Q<ListQ>) -> R<Json<Value>> {
+        // reads work while disabled — the cockpit must be able to show old runs
+        let limit = q.limit.unwrap_or(30).clamp(1, 100);
+        let db = h.db.clone();
+        let runs = join(tokio::task::spawn_blocking(move || runs::list_runs(&db, q.artikel_no, limit))).await??;
+        Ok(Json(json!({"runs": runs})))
+    }
+
+    // ── DELETE /runs/{id} — remove a finished run and its picture ───────────────────────────────────
+    async fn delete_run(State(h): S, Path(id): Path<i64>) -> R<Json<Value>> {
+        let (db, data) = (h.db.clone(), h.data.clone());
+        join(tokio::task::spawn_blocking(move || runs::delete_run(&db, &data, id))).await??;
+        Ok(Json(json!({"deleted": id})))
+    }
+
+    // ── POST /runs/{id}/restore — undo of a delete (the UI's Cmd/Ctrl+Z) ─────────────────────────────
+    async fn restore_run(State(h): S, Path(id): Path<i64>) -> R<Json<Value>> {
+        let db = h.db.clone();
+        join(tokio::task::spawn_blocking(move || runs::restore_run(&db, id))).await??;
+        Ok(Json(json!({"restored": id})))
+    }
+
+    // ── POST /runs/{id}/cancel ──────────────────────────────────────────────────────────────────────
+
+    async fn cancel_run(State(h): S, Path(id): Path<i64>) -> R<Json<Value>> {
+        let db = h.db.clone();
+        let prev = join(tokio::task::spawn_blocking(move || runs::cancel_pending(&db, id))).await??;
+        if prev == "running" {
+            // A running row: the route interrupts ComfyUI itself (best effort; the worker may already
+            // be past the prompt) and marks the row — the worker notices on its next status poll and
+            // lets go without writing done.
+            let _ = worker::shared_client().post(format!("{}/interrupt", worker::comfy_base())).timeout(Duration::from_secs(3)).json(&json!({})).send().await;
+            let db2 = h.db.clone();
+            join(
+                tokio::task::spawn_blocking(move || {
+                    db2.write(|c| {
+                        Ok(c.execute("UPDATE lab_runs SET status = 'cancelled', phase = 'abgebrochen', finished_at = ? WHERE run_id = ? AND status = 'running'", rusqlite::params![tower_core::now(), id])?)
+                    })
+                }),
+            )
+            .await??;
+        }
+        Ok(Json(json!({"previous": prev, "status": "cancelled"})))
+    }
+
+    // ── GET /view/{id} — ComfyUI stays loopback; only this persisted file is served ─────────────────
+
+    #[derive(Deserialize)]
+    struct ViewQ {
+        dl: Option<String>,
+    }
+
+    async fn view(State(h): S, Path(id): Path<i64>, Q(q): Q<ViewQ>) -> R<Response> {
+        let db = h.db.clone();
+        let data = h.data.clone();
+        let dl = q.dl.unwrap_or_default();
+        let (bytes, ctype, download, name) = join(
+            tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<u8>, &'static str, bool, String)> {
+                let run = runs::get_run(&db, id)?;
+                let artikel = run["artikel_no"].as_i64().unwrap_or(0);
+                let path = run["output_path"].as_str().map(PathBuf::from).unwrap_or_else(|| runs::output_path(&data, id));
+                let png = std::fs::read(&path).map_err(|_| anyhow::anyhow!("output not found: run {id} hat keine Ausgabedatei"))?;
+                match dl.as_str() {
+                    "jpg" | "jpeg" => {
+                        let img = image::open(&path).map_err(|e| anyhow::anyhow!("output png unreadbar: {e}"))?;
+                        let rgb = runs::flatten_white(img.to_rgba8());
+                        let mut buf = std::io::Cursor::new(Vec::new());
+                        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 92).encode_image(&rgb)?;
+                        Ok((buf.into_inner(), "image/jpeg", true, format!("AD-{artikel}-lab-{id}.jpg")))
+                    }
+                    "png" => Ok((png, "image/png", true, format!("AD-{artikel}-lab-{id}.png"))),
+                    "" => Ok((png, "image/png", false, String::new())),
+                    other => anyhow::bail!("dl muss jpg oder png sein, nicht '{other}'"),
+                }
+            }),
+        )
+        .await??;
+        // inline: cacheable privately; as download the browser should not cache the filename anyway.
+        let mut b = Response::builder().status(StatusCode::OK).header(CONTENT_TYPE, ctype);
+        if download {
+            b = b.header(CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\""));
+        } else {
+            b = b.header(CACHE_CONTROL, "private, max-age=86400");
+        }
+        Ok(b.body(axum::body::Body::from(bytes)).expect("response"))
+    }
+
+    // ── POST /upload (multipart field `image`) — allowed even while disabled (harmless store) ──────
+
+    async fn upload(State(h): S, mut mp: Multipart) -> R<Json<Value>> {
+        let mut stored: Option<Value> = None;
+        while let Some(field) = mp.next_field().await.map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("upload: {e}")))? {
+            let fname = field.file_name().map(String::from);
+            let bytes = field.bytes().await.map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("upload: {e}")))?;
+            if bytes.is_empty() {
+                continue;
+            }
+            let db = h.db.clone();
+            let store = tower_files::Store::new(&h.data);
+            let s = join(
+                tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+                    let st = db.write(|c| Ok(store.put(c, &bytes, fname.as_deref(), None)?))?;
+                    Ok(json!({"sha": st.sha, "ext": st.ext}))
+                }),
+            )
+            .await??;
+            stored = Some(s); // usually exactly one field; the last non-empty one wins
+        }
+        stored.map(Json).ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "Kein Bild im Feld 'image' empfangen".into()))
+    }
+
+    // ── GET /product/{artikel_no} — deep-link helper: resolve AD-<n> → row id for the cockpit ──────
+
+    async fn product_ref(State(h): S, Path(nr): Path<i64>) -> R<Json<Value>> {
+        use rusqlite::OptionalExtension;
+        let db = h.db.clone();
+        let found = join(
+            tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Value>> {
+                let row = db.read(|c| {
+                    Ok(c.query_row(
+                        "SELECT id, artikel_no, name FROM products WHERE artikel_no = ? AND deleted_at IS NULL",
+                        [nr],
+                        |r| Ok(json!({ "id": r.get::<_, i64>(0)?, "artikel_no": r.get::<_, i64>(1)?, "name": r.get::<_, String>(2)? })),
+                    )
+                    .optional()?)
+                })?;
+                Ok(row)
+            }),
+        )
+        .await??;
+        found.map(Json).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("AD-{nr} nicht gefunden")))
+    }
+
+    // ── apply / new-product — work while disabled too (only read the persisted file) ────────────────
+
+    #[derive(Deserialize)]
+    struct ApplyIn {
+        #[serde(rename = "as")]
+        as_: String,
+    }
+
+    async fn apply_run(State(h): S, Path(id): Path<i64>, Json(b): Json<ApplyIn>) -> R<Json<Value>> {
+        let db = h.db.clone();
+        let data = h.data.clone();
+        let v = join(tokio::task::spawn_blocking(move || runs::apply(&db, &data, id, &b.as_, ACTOR))).await??;
+        if let (Some(pid), Some(batch)) = (v["product_id"].as_i64(), v["batch"].as_i64()) {
+            h.emit("products", &[pid], ACTOR, Some(batch));
+        }
+        Ok(Json(v))
+    }
+
+    #[derive(Deserialize)]
+    struct ApplyManyIn {
+        run_ids: Vec<i64>,
+        #[serde(rename = "as")]
+        as_: String,
+    }
+
+    /// POST /apply-many {run_ids, as} — several finished runs of one product, one undo batch (0.8.14)
+    async fn apply_many(State(h): S, Json(b): Json<ApplyManyIn>) -> R<Json<Value>> {
+        let db = h.db.clone();
+        let data = h.data.clone();
+        let v = join(tokio::task::spawn_blocking(move || runs::apply_many(&db, &data, &b.run_ids, &b.as_, ACTOR))).await??;
+        if let (Some(pid), Some(batch)) = (v["product_id"].as_i64(), v["batch"].as_i64()) {
+            h.emit("products", &[pid], ACTOR, Some(batch));
+        }
+        Ok(Json(v))
+    }
+
+    #[derive(Deserialize)]
+    struct NewProductIn {
+        name: Option<String>,
+    }
+
+    async fn new_product_run(State(h): S, Path(id): Path<i64>, body: Option<Json<NewProductIn>>) -> R<Json<Value>> {
+        let name = body.and_then(|Json(b)| b.name).filter(|n| !n.trim().is_empty());
+        let db = h.db.clone();
+        let data = h.data.clone();
+        let v = join(tokio::task::spawn_blocking(move || runs::new_product(&db, &data, id, name.as_deref(), ACTOR))).await??;
+        if let (Some(pid), Some(batch)) = (v["product_id"].as_i64(), v["batch"].as_i64()) {
+            h.emit("products", &[pid], ACTOR, Some(batch));
+        }
+        Ok(Json(v))
+    }
+}
+
+
+/// The graph builder's golden tests: the Rust builder must keep producing the Klein graph proved on
+/// AD-1694 (2026-11-13). Re-record with `ZWERK_GOLDEN_WRITE=1 cargo test -p mod-lab golden` ONLY after
+/// a new graph has been verified against the real engine. App-neutral: builds graphs only — no DB, no
+/// product tables.
+#[cfg(test)]
+mod golden_tests {
+    use super::graph::{BG_PROMPT, Job, build_graph, color_prompt, color_prompt_direct, edit_prompt};
+    use super::tools;
+    use serde_json::{Value, json};
+
+    fn check(name: &str, got: &Value) {
+        let path = format!("{}/tests/golden/{name}.json", env!("CARGO_MANIFEST_DIR"));
+        if std::env::var("ZWERK_GOLDEN_WRITE").is_ok() {
+            std::fs::write(&path, serde_json::to_string_pretty(got).unwrap() + "\n").unwrap();
+        }
+        let want: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(got, &want, "{name} graph drifted from tests/golden/{name}.json");
+    }
+
+    #[test]
+    fn graph_matches_klein_goldens() {
+        let b = [382u16, 66, 488, 958];
+        let job = |tool, prompt, hex, bbox| build_graph(&Job { tool, prompt, steps: 16, seed: 42, upload_name: "UPLOAD.png", hex, bbox });
+        let nobg = job("freisteller", BG_PROMPT, None, None);
+        check("klein_nobg", &nobg);
+        let cp = color_prompt("the desk top", "", Some(&b));
+        let color = job("umfaerben", &cp, Some("#8a9a5b"), Some(&b));
+        check("klein_color", &color);
+        let named_p = color_prompt_direct("the desk top", "sage green", "", None);
+        let named = job("umfaerben", &named_p, None, None);
+
+        // every graph: the reference picture enters through the DOTTED Autogrow key (a nested object is
+        // silently ignored), and the output latent is the reference-sized one.
+        for g in [&nobg, &color, &named] {
+            let inputs = g["6"]["inputs"].as_object().unwrap();
+            assert_eq!(inputs["images.image0"], json!(["9", 0]));
+            assert!(!inputs.contains_key("images"), "node 6 must not carry a nested images object");
+            assert_eq!(g["7"]["inputs"]["latent_image"], json!(["6", 2]));
+            assert_eq!(g["7"]["inputs"]["cfg"], json!(1.0));
+        }
+        // hex: verbatim magenta caption, no upsampler, recolor node clipped to the box
+        assert!(color.get("21").is_none(), "hex path must not run the upsampler");
+        assert_eq!(color["4"]["inputs"]["text"].as_str().unwrap(), cp);
+        assert!(cp.contains("magenta") && cp.contains("<target_1>") && cp.ends_with("\"desc\":\"the region to change\",\"id\":\"target_1\"}]"));
+        assert_eq!(color["12"]["inputs"]["box"], json!("382,66,488,958"));
+        assert_eq!(color["10"]["inputs"]["images"], json!(["12", 0]));
+        // upsampled paths: node 4 encodes the upsampler's caption, the upsampler sees the photo
+        for g in [&nobg, &named] {
+            assert_eq!(g["4"]["inputs"]["text"], json!(["21", 0]));
+            assert_eq!(g["21"]["inputs"]["images.image1"], json!(["9", 0]));
+            assert!(g.get("12").is_none());
+        }
+        assert!(!named_p.contains("magenta"));
+        // extra is appended after a newline; a box adds the citation + table
+        assert!(color_prompt("x", " more ", None).ends_with("\nmore"));
+        assert!(edit_prompt("make it blue", Some(&b)).contains("<target_1>. [{"));
+        assert_eq!(edit_prompt("make it blue", None), "make it blue");
+    }
+
+    /// The registry (ADR 0026): every entry resolves by id and by its legacy alias, and carries a
+    /// backend + an i18n label key. `flip` is a local mirror and must NOT be registered.
+    #[test]
+    fn registry_resolves_by_id_and_legacy_alias() {
+        assert!(!tools::TOOLS.is_empty());
+        for t in tools::TOOLS {
+            assert_eq!(tools::get(t.id).map(|x| x.id), Some(t.id), "{} must resolve by id", t.id);
+            assert!(t.label_key.starts_with("lab.tool."), "{} has no i18n label key", t.id);
+            assert!(matches!(t.backend, tools::LabBackend::Graph | tools::LabBackend::Process), "{} has no backend", t.id);
+            assert!(tools::resolve(t.id).is_some());
+        }
+        for (legacy, id) in [("nobg", "freisteller"), ("edit", "bearbeiten"), ("color", "umfaerben")] {
+            assert_eq!(tools::resolve(legacy).map(|t| t.id), Some(id), "legacy '{legacy}' must alias {id}");
+        }
+        assert!(tools::resolve("flip").is_none(), "flip is a local mirror, not a registered tool");
+        assert!(tools::get("nobg").is_none(), "get() is exact-id only; aliases live in resolve()");
+        assert_eq!(tools::for_app("zwerk").len(), tools::TOOLS.len());
+        assert!(tools::for_app("triebwerk").is_empty(), "no tool opts into triebwerk yet");
+    }
+}
