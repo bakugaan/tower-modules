@@ -5,7 +5,7 @@
    booting (it rewrites the hash), we resolve the AD number and open the cockpit anyway.
 
    Full-viewport overlay over the current page: source strip (product images + own upload),
-   tool tabs come from the module's tool registry (GET /api/m/lab/tools; German fallback labels here), instant mirror buttons + px/data size under the stage
+   tool tabs come from the module's tool registry (GET /api/m/lab/tools; labels from the kernel i18n), instant mirror buttons + px/data size under the stage
    (POST /transform, GET /info — no engine), queue tiles polling GET runs every 2 s
    (runs started via MCP show up too), Stop / JPG / PNG / Apply / new colour product.
    Behaviour ported from hermes-web's imagelab.js (swatch = mean colour of the central 60 %,
@@ -31,28 +31,27 @@
   if (!LAB_HASH && /^#lab=/.test(location.hash || '')) history.replaceState(null, '', location.pathname + location.search);
 
   // Tool registry (ADR 0026): the ids and their i18n keys come from GET /api/m/lab/tools at load time.
-  // These German labels are zwerk's own translation of the keys — and the fallback while the fetch is in
-  // flight or fails (TriebWerk serves its own labels for the same keys).
-  const LAB_I18N = { 'lab.tool.freisteller': 'Freisteller', 'lab.tool.bearbeiten': 'Bearbeiten', 'lab.tool.umfaerben': 'Umfärben' };
+  // Labels resolve through the kernel's global t() so each app renders them in its own UI language
+  // (the kernel serves ui/i18n.js — the de/en table — before /modules.js); the id-only list below keeps
+  // the tabs painting while the fetch is in flight or fails.
   const LAB_TOOLS_FALLBACK = [
     { id: 'freisteller', label_key: 'lab.tool.freisteller' },
     { id: 'bearbeiten', label_key: 'lab.tool.bearbeiten' },
     { id: 'umfaerben', label_key: 'lab.tool.umfaerben' },
   ];
   let LAB_TOOLS = LAB_TOOLS_FALLBACK;
-  let MODE_LABEL = Object.assign({}, LAB_I18N);   // i18n key → label, refilled by tool id below
-  const labelOf = t => LAB_I18N[t.label_key] || t.id;
+  let MODE_LABEL = {};                        // tool id → label, refilled by useTools below
   // tile labels only (the tabs are the registry); `flip` = instant local mirror, no engine
-  let RUN_LABEL = Object.assign({}, MODE_LABEL, { flip: 'Gespiegelt' });
+  let RUN_LABEL = { flip: 'Gespiegelt' };
   // paint MODE_LABEL/RUN_LABEL from whatever tool list we have (registry or fallback)
   function useTools(list) {
     if (!Array.isArray(list) || !list.length) return;
     LAB_TOOLS = list;
     MODE_LABEL = {}; RUN_LABEL = { flip: 'Gespiegelt' };
-    LAB_TOOLS.forEach(t => { MODE_LABEL[t.id] = labelOf(t); RUN_LABEL[t.id] = labelOf(t); });
+    LAB_TOOLS.forEach(tool => { const lbl = t(tool.label_key) || tool.id; MODE_LABEL[tool.id] = lbl; RUN_LABEL[tool.id] = lbl; });
   }
   useTools(LAB_TOOLS_FALLBACK);
-  api('/api/m/lab/tools?app=zwerk').then(d => { useTools(d && d.tools); if (U && U.rebuildTabs) U.rebuildTabs(); }).catch(() => {});
+  api('/api/m/lab/tools').then(d => { useTools(d && d.tools); if (U && U.rebuildTabs) U.rebuildTabs(); }).catch(() => {});
   const OP_LABEL = { flip_h: '⇋ horizontal', flip_v: '⇵ vertikal' };
   const STATUS_LABEL = { pending: 'wartend', running: 'läuft', done: 'fertig', error: 'Fehler', cancelled: 'abgebrochen' };
 

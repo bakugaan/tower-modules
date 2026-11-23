@@ -21,7 +21,8 @@ pub struct LabTool {
     pub label_key: &'static str,
     /// Parameter names this tool reads (subset of the run's fields).
     pub params: &'static [&'static str],
-    /// Apps that offer this tool. `zwerk` today; TriebWerk opts in per entry.
+    /// Apps that offer this tool. Every app that instantiates the module opts in per entry
+    /// (`zwerk` for all three; TriebWerk so far only for the cutout).
     pub apps: &'static [&'static str],
     /// Which engine runs it.
     pub backend: LabBackend,
@@ -33,7 +34,7 @@ pub const TOOLS: &[LabTool] = &[
         id: "freisteller",
         label_key: "lab.tool.freisteller",
         params: &["no_wheels", "mirror_clean", "prompt"],
-        apps: &["zwerk"],
+        apps: &["zwerk", "triebwerk"],
         backend: LabBackend::Graph,
     },
     LabTool {

@@ -72,7 +72,24 @@ pub const ROW_ACTIONS: &[RowAction] = &[RowAction {
 mod mcp;
 pub use mcp::tools as mcp_tools;
 
-pub struct LabModule;
+/// The app's configuration of the module (ADR 0026 §5: one crate, one **instance** per app). The app
+/// passes its own name so the registry route and the UI serve that app's tool set and labels.
+#[derive(Debug, Clone)]
+pub struct LabInstance {
+    /// The app's name (e.g. `zwerk`, `triebwerk`); the `/tools` route defaults to this app's tools.
+    pub app: &'static str,
+}
+
+/// The module: `LabModule::new(LabInstance { app })` in each app's server (and MCP module list).
+pub struct LabModule {
+    pub inst: std::sync::Arc<LabInstance>,
+}
+
+impl LabModule {
+    pub fn new(inst: LabInstance) -> LabModule {
+        LabModule { inst: std::sync::Arc::new(inst) }
+    }
+}
 
 impl Module for LabModule {
     fn id(&self) -> &'static str {
@@ -89,7 +106,7 @@ impl Module for LabModule {
     /// only when the environment carries `ZWERK_LAB=on`.
     #[cfg(feature = "web")]
     fn routes(&self, host: std::sync::Arc<tower_core::module::Host>) -> Option<axum::Router> {
-        Some(web::routes(host))
+        Some(web::routes(host, self.inst.app))
     }
     fn row_actions(&self) -> &'static [RowAction] {
         ROW_ACTIONS
@@ -106,7 +123,7 @@ impl Module for LabModule {
 /// any thread. The crate owns no domain tables, so this is all its tests need — no app crate involved.
 #[doc(hidden)]
 pub fn test_init() {
-    let mods: Vec<std::sync::Arc<dyn Module>> = vec![std::sync::Arc::new(LabModule)];
+    let mods: Vec<std::sync::Arc<dyn Module>> = vec![std::sync::Arc::new(LabModule::new(LabInstance { app: "zwerk" }))];
     tower_core::module::init_registry(&mods).unwrap();
 }
 
@@ -148,7 +165,7 @@ mod web {
 
     /// Routes relative to `/api/m/lab`. The mount hook (ADR 0006, like the image-import watcher):
     /// startup reset always; the worker only when `ZWERK_LAB=on`.
-    pub fn routes(host: Arc<Host>) -> Router {
+    pub fn routes(host: Arc<Host>, app: &'static str) -> Router {
         if let Err(e) = worker::startup_reset(&host.db) {
             tracing::warn!("lab: Start-Reset fehlgeschlagen: {e:#}");
         }
@@ -173,6 +190,7 @@ mod web {
             .route("/product/{artikel_no}", get(product_ref))
             .route("/transform", post(transform))
             .route("/info", get(info))
+            .layer(Extension(app))
             .with_state(host)
     }
 
@@ -263,10 +281,10 @@ mod web {
     // ── GET /tools — the registry, so the UI's tabs/labels come from the crate (ADR 0026) ──────────
 
     /// The tool registry for this app: id, i18n label key, params, backend. Read-only and available
-    /// while the engine is off (the registry is static). An app renders `label_key` in its own language
-    /// and names itself with `?app=` (default `zwerk`, the first app wired to this module).
-    async fn tools_list(Q(q): Q<ToolsQ>) -> R<Json<Value>> {
-        let app = q.app.as_deref().unwrap_or("zwerk");
+    /// while the engine is off (the registry is static). An app renders `label_key` in its own language;
+    /// `?app=` may name another app, but defaults to this instance's app (ADR 0026 §5).
+    async fn tools_list(Extension(default_app): Extension<&'static str>, Q(q): Q<ToolsQ>) -> R<Json<Value>> {
+        let app = q.app.as_deref().unwrap_or(default_app);
         let tools: Vec<Value> = crate::tools::for_app(app)
             .into_iter()
             .map(|t| {
@@ -289,7 +307,7 @@ mod web {
 
     #[derive(Deserialize)]
     struct ToolsQ {
-        /// Which app's tool set to return (`zwerk` by default).
+        /// Which app's tool set to return (defaults to this instance's app).
         app: Option<String>,
     }
 
@@ -620,6 +638,7 @@ mod golden_tests {
         assert!(tools::resolve("flip").is_none(), "flip is a local mirror, not a registered tool");
         assert!(tools::get("nobg").is_none(), "get() is exact-id only; aliases live in resolve()");
         assert_eq!(tools::for_app("zwerk").len(), tools::TOOLS.len());
-        assert!(tools::for_app("triebwerk").is_empty(), "no tool opts into triebwerk yet");
+        let tw: Vec<&str> = tools::for_app("triebwerk").iter().map(|t| t.id).collect();
+        assert_eq!(tw, vec!["freisteller"], "triebwerk opts in only to the cutout");
     }
 }
