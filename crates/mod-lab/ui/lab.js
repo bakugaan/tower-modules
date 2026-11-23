@@ -1,0 +1,1054 @@
+/* mod-lab Image Lab module UI (crate mod-lab, ADR 0006 / 0026) — the cockpit overlay.
+   Served inside /modules.js after app.js and views.js, so it uses their globals:
+   h, api, toast, fail, openDetail, M. Module scripts run BEFORE the core boot(), so the
+   deep link #lab=<artikel_no> is captured at script-load time; after the core finished
+   booting (it rewrites the hash), we resolve the AD number and open the cockpit anyway.
+
+   Full-viewport overlay over the current page: source strip (product images + own upload),
+   tool tabs come from the module's tool registry (GET /api/m/lab/tools; German fallback labels here), instant mirror buttons + px/data size under the stage
+   (POST /transform, GET /info — no engine), queue tiles polling GET runs every 2 s
+   (runs started via MCP show up too), Stop / JPG / PNG / Apply / new colour product.
+   Behaviour ported from hermes-web's imagelab.js (swatch = mean colour of the central 60 %,
+   white plate); restyled on zwerk's app.css tokens. No inline handlers (CSP). */
+(function () {
+  'use strict';
+
+  // Shortcut labels come from the central registry (ADR 0020 §7): every '⌘/Strg-…' hint below is
+  // rendered from a display-only binding (no run → never dispatches; the keydown handlers in this
+  // file stay the dispatchers), so a label can never drift from the combo it describes.
+  const KEYS = (window.zw || {}).keys;
+  if (KEYS) {
+    KEYS.register({ id: 'lab.prev', combo: 'ArrowLeft' });
+    KEYS.register({ id: 'lab.next', combo: 'ArrowRight' });
+    KEYS.register({ id: 'lab.flip', combo: 'p' });
+    KEYS.register({ id: 'lab.select_all', combo: 'mod+a' });
+  }
+  const K = id => (KEYS && KEYS.display(id)) || id;
+
+  // ── deep link: captured NOW (before boot() rewrites the hash) ───────────────────────────────
+  const LAB_HASH = (location.hash || '').match(/^#lab=(\d+)$/);
+  // a broken lab hash (e.g. "#lab=undefined" bookmarked/reloaded from 0.6.0) is dropped at load
+  if (!LAB_HASH && /^#lab=/.test(location.hash || '')) history.replaceState(null, '', location.pathname + location.search);
+
+  // Tool registry (ADR 0026): the ids and their i18n keys come from GET /api/m/lab/tools at load time.
+  // These German labels are zwerk's own translation of the keys — and the fallback while the fetch is in
+  // flight or fails (TriebWerk serves its own labels for the same keys).
+  const LAB_I18N = { 'lab.tool.freisteller': 'Freisteller', 'lab.tool.bearbeiten': 'Bearbeiten', 'lab.tool.umfaerben': 'Umfärben' };
+  const LAB_TOOLS_FALLBACK = [
+    { id: 'freisteller', label_key: 'lab.tool.freisteller' },
+    { id: 'bearbeiten', label_key: 'lab.tool.bearbeiten' },
+    { id: 'umfaerben', label_key: 'lab.tool.umfaerben' },
+  ];
+  let LAB_TOOLS = LAB_TOOLS_FALLBACK;
+  let MODE_LABEL = Object.assign({}, LAB_I18N);   // i18n key → label, refilled by tool id below
+  const labelOf = t => LAB_I18N[t.label_key] || t.id;
+  // tile labels only (the tabs are the registry); `flip` = instant local mirror, no engine
+  let RUN_LABEL = Object.assign({}, MODE_LABEL, { flip: 'Gespiegelt' });
+  // paint MODE_LABEL/RUN_LABEL from whatever tool list we have (registry or fallback)
+  function useTools(list) {
+    if (!Array.isArray(list) || !list.length) return;
+    LAB_TOOLS = list;
+    MODE_LABEL = {}; RUN_LABEL = { flip: 'Gespiegelt' };
+    LAB_TOOLS.forEach(t => { MODE_LABEL[t.id] = labelOf(t); RUN_LABEL[t.id] = labelOf(t); });
+  }
+  useTools(LAB_TOOLS_FALLBACK);
+  api('/api/m/lab/tools?app=zwerk').then(d => { useTools(d && d.tools); if (U && U.rebuildTabs) U.rebuildTabs(); }).catch(() => {});
+  const OP_LABEL = { flip_h: '⇋ horizontal', flip_v: '⇵ vertikal' };
+  const STATUS_LABEL = { pending: 'wartend', running: 'läuft', done: 'fertig', error: 'Fehler', cancelled: 'abgebrochen' };
+
+  // ── styles (one injected <style>; style-src 'unsafe-inline' allows this) ────────────────────
+  const CSS = `
+.lab-overlay { position: fixed; inset: 0; z-index: 1000; background: var(--bg); color: var(--ink);
+  display: flex; flex-direction: column; }
+/* core toasts (z 70) must show above the cockpit, or every Starten/apply message is invisible */
+#toast { z-index: 1100; }
+.lab-tile.deleting { opacity: .45; pointer-events: none; transition: opacity .15s; }
+.lab-gomsg { font-size: var(--fs-sm2); margin: 0; min-height: 18px; color: var(--muted); }
+.lab-gomsg.ok { color: var(--ok); } .lab-gomsg.warn { color: var(--warn); } .lab-gomsg.err { color: var(--bad); }
+.lab-head { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.lab-title { font-size: var(--fs-xl); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lab-pill { font: var(--fs-xs) var(--font-mono); padding: 2px 8px; border-radius: 3px; border: 1px solid var(--line-strong);
+  color: var(--muted); white-space: nowrap; }
+.lab-pill.off { color: var(--bad); } .lab-pill.on { color: var(--ok); } .lab-pill.busy { color: var(--warn); }
+.lab-close { flex: none; }
+.lab-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 320px 1fr 400px; }
+.lab-left { border-right: 1px solid var(--line); overflow-y: auto; padding: 10px; display: flex;
+  flex-direction: column; gap: 10px; min-width: 0; }
+.lab-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.lab-strip { display: flex; flex-wrap: wrap; gap: 6px; }
+.lab-src { width: 76px; cursor: pointer; border: 2px solid transparent; border-radius: var(--radius); }
+.lab-src.sel { border-color: var(--accent); }
+.lab-src.cur:not(.sel) { border-color: var(--line-strong); }
+.lab-src-nr { font: var(--fs-2xs) var(--font-mono); color: var(--muted); text-align: center; white-space: nowrap; overflow: hidden; }
+.lab-src-none { height: 76px; display: flex; align-items: center; justify-content: center; font-size: var(--fs-2xs);
+  color: var(--faint); background: var(--well); }
+.lab-src img { width: 100%; height: 76px; object-fit: cover; display: block; background: var(--well); }
+.lab-drop { border: 1px dashed var(--line-strong); border-radius: var(--radius); padding: 10px; text-align: center;
+  color: var(--muted); cursor: pointer; font-size: var(--fs-sm); }
+.lab-drop.over { border-color: var(--accent); color: var(--accent-ink); background: var(--accent-wash); }
+.lab-filein { display: none; }
+.lab-tabs { display: flex; flex-wrap: wrap; gap: 3px; }
+.lab-field { display: flex; flex-direction: column; gap: 6px; }
+.lab-field label { font-size: var(--fs-sm); color: var(--muted); }
+.lab-hint { font-size: var(--fs-sm); color: var(--muted); margin: 0; }
+.lab-in, .lab-ta { background: var(--well); border: 1px solid var(--line-strong); border-radius: var(--radius);
+  padding: 4px 8px; min-width: 0; width: 100%; }
+.lab-colorrow { display: flex; align-items: center; gap: 6px; }
+.lab-swatch { width: 22px; height: 22px; border-radius: 3px; border: 1px solid var(--line-strong); flex: none;
+  background: transparent; }
+.lab-adv summary { cursor: pointer; font-size: var(--fs-sm); color: var(--muted); }
+.lab-advrow { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+.lab-advrow label { font-size: var(--fs-sm); color: var(--muted); width: 52px; flex: none; }
+.lab-advrow input { width: 100px; }
+.lab-stagebar { display: flex; flex-wrap: wrap; gap: 3px; padding: 6px 10px 0; }
+.lab-stagebar .lab-sp { flex: 1; }
+.lab-info { font: var(--fs-sm) var(--font-mono); color: var(--muted); padding: 0 10px 6px; min-height: 16px; }
+.lab-info-file { overflow-wrap: anywhere; user-select: text; }
+.lab-info-file b { color: var(--ink); font-weight: 600; }
+.lab-stageview { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 10px; position: relative; }
+.lab-stage-img.boxable { cursor: crosshair; touch-action: none; user-select: none; }
+.lab-box { position: absolute; border: 2px solid var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent);
+  pointer-events: none; border-radius: 2px; }
+.lab-stage-img { max-width: 100%; max-height: 100%; object-fit: contain; display: block; border-radius: var(--radius); }
+.lab-stage-img.on-white { background-color: #fff; } /* stays white in both themes: judge it against shipping */
+.lab-stage-empty { text-align: center; color: var(--muted); padding: 24px; }
+.lab-queue { border-left: 1px solid var(--line); min-height: 0; overflow-y: auto; padding: 8px;
+  display: flex; flex-direction: column; gap: 6px; }
+.lab-queue-empty { color: var(--faint); font-size: var(--fs-sm); padding: 4px; }
+.lab-tile { display: flex; gap: 10px; align-items: flex-start; border: 1px solid var(--line-strong);
+  border-radius: var(--radius); padding: 8px; background: var(--surface); }
+.lab-tile.done { cursor: pointer; }
+.lab-tile.sel { border-color: var(--accent); }
+.lab-thumb { width: 76px; height: 76px; flex: none; background: #fff; border-radius: 3px; }
+.lab-thumb img { width: 76px; height: 76px; object-fit: contain; display: block; }
+.lab-tinfo { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.lab-trow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.lab-time { font: var(--fs-xs) var(--font-mono); color: var(--muted); }
+.lab-chip { font-size: var(--fs-xs); padding: 1px 7px; border-radius: 3px; }
+.lab-st-pending, .lab-st-running { background: var(--warn); color: var(--bg); }
+.lab-st-done { background: var(--ok); color: var(--bg); }
+.lab-st-error { background: var(--bad); color: var(--bg); }
+.lab-st-cancelled { background: var(--muted); color: var(--bg); }
+.lab-mcp { font-size: var(--fs-xs); color: var(--accent-ink); }
+.lab-phase { color: var(--muted); font-size: var(--fs-sm); }
+.lab-err { color: var(--bad); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.lab-prompt { font-size: var(--fs-sm); color: var(--muted); overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.lab-tacts { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
+.lab-tacts a { text-decoration: none; }
+.lab-tacts .lab-sp { flex: 1; }
+.lab-tacts + .lab-tacts { margin-top: 2px; }
+/* multi-image runs (0.8.14): one card per run group, a thumb per image; ✓ = goes into Bild ersetzen */
+.lab-src.multi { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.lab-multi { font-size: var(--fs-sm); color: var(--accent-ink); }
+.lab-gtile { flex-direction: column; gap: 6px; }
+.lab-gthumbs { display: flex; flex-wrap: wrap; gap: 4px; }
+.lab-gthumb { position: relative; width: 64px; height: 64px; background: #fff; border-radius: 3px; border: 2px solid transparent; cursor: pointer; }
+.lab-gthumb img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.lab-gthumb.sel { border-color: var(--accent); }
+.lab-gthumb.out img { opacity: .3; }
+.lab-gthumb.wait { display: flex; align-items: center; justify-content: center; font: var(--fs-2xs) var(--font-mono); color: var(--muted); background: var(--well); cursor: default; }
+.lab-gthumb.err { color: var(--bad); }
+.lab-gpick { position: absolute; top: 2px; right: 2px; width: 18px; height: 18px; border-radius: 3px; border: 1px solid var(--line-strong);
+  background: var(--surface); color: var(--ok); font-size: var(--fs-sm); line-height: 16px; text-align: center; padding: 0; cursor: pointer; }
+.lab-gthumb.out .lab-gpick { color: var(--bad); }
+.lab-multigrid { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; align-content: center; max-height: 100%; overflow: auto; }
+.lab-multigrid img { width: 180px; height: 180px; object-fit: contain; background: #fff; border-radius: var(--radius); }
+.lab-check { display: flex; align-items: center; gap: 6px; font-size: var(--fs-sm2); cursor: pointer; }
+.lab-go-busy { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+.lab-go-busy .ql-loader { color: currentColor; }
+/* responsive: 3 columns → narrower sidebars → queue under the stage → one scrolling column */
+@media (max-width: 1400px) { .lab-body { grid-template-columns: 280px 1fr 390px; } }
+@media (max-width: 1150px) { .lab-body { grid-template-columns: 280px 1fr; grid-template-rows: minmax(0, 1fr) auto; }
+  .lab-left { grid-row: 1 / 3; }
+  .lab-queue { border-left: 0; border-top: 1px solid var(--line); max-height: 38vh; } }
+@media (max-width: 760px) { .lab-body { display: block; overflow-y: auto; }
+  .lab-left { overflow: visible; border-right: 0; border-bottom: 1px solid var(--line); }
+  .lab-main { min-height: 0; }
+  .lab-stageview { height: 62vh; min-height: 260px; flex: none; }
+  .lab-queue { overflow: visible; max-height: none; border-left: 0; border-top: 1px solid var(--line); }
+  .lab-head { padding: 6px 8px; gap: 6px; } .lab-title { font-size: var(--fs-md); } }
+`;
+  if (!document.getElementById('lab-css')) {
+    const style = h('style', { id: 'lab-css' });
+    style.textContent = CSS;
+    document.head.appendChild(style);
+  }
+
+  // ── last-mode memory (replaces the old IndexedDB slot) ───────────────────────────────────────
+  function lastGet() {
+    try { return JSON.parse(localStorage.getItem('zwerk-lab-last') || 'null') || {}; } catch (e) { return {}; }
+  }
+  function lastSet(o) {
+    try { localStorage.setItem('zwerk-lab-last', JSON.stringify(o)); } catch (e) { /* private mode */ }
+  }
+
+  // ── the single open cockpit (null = closed) ──────────────────────────────────────────────────
+  let U = null;
+
+  // Esc closes; P flips the stage between a result and its original; ⌘/Strg+A selects every product image (not while typing)
+  function escKey(e) {
+    if (e.key === 'Escape') { closeLab(true); return; }
+    if ((e.key === 'a' || e.key === 'A') && (e.ctrlKey || e.metaKey) && !e.altKey && U && U.selectAll) {
+      const t = e.target;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      e.preventDefault();
+      U.selectAll();
+      return;
+    }
+    if ((e.key === 'p' || e.key === 'P') && !e.ctrlKey && !e.metaKey && !e.altKey && U && U.toggle) {
+      const t = e.target;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      e.preventDefault();
+      U.toggle();
+      return;
+    }
+    const dir = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[e.key];
+    if (dir && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && U && U.step) {
+      const t = e.target;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      e.preventDefault();
+      U.step(dir);
+    }
+  }
+
+  // nav = user close (Esc / ✕): step back over the history entry the open pushed, so the browser /
+  // mouse Back button and Esc land on the same page; popstate then tears down. Without nav (switch
+  // inside a set, new product → detail) the entry is rewritten in place instead.
+  function closeLab(nav) {
+    if (!U) return;
+    if (nav === true && history.state && history.state.zwlab) { history.back(); return; }
+    teardown(true);
+  }
+  function teardown(restore) {
+    clearInterval(U.timer);
+    document.removeEventListener('keydown', escKey);
+    if (U.onUndone) document.removeEventListener('zw:undone', U.onUndone);
+    U.el.remove();
+    // never restore a stale lab hash (e.g. "#lab=undefined" left over from 0.6.0) — drop it instead
+    const back = /^#lab=/.test(U.prevHash || '') ? location.pathname + location.search : U.prevHash;
+    if (restore) history.replaceState(null, '', back);
+    U = null;
+  }
+  // Back (button, mouse, Alt+←) leaves the lab entry → close; Forward onto a lab entry → reopen it
+  addEventListener('popstate', () => {
+    const m = (location.hash || '').match(/^#lab=(\d+)$/);
+    if (U && !m) teardown(false);
+    else if (!U && m) api('/api/m/lab/product/' + m[1]).then(p => api('/api/rows/products/' + p.id)).then(row => openLab(row, 0, { reuse: true })).catch(fail);
+  });
+
+  function openByRow(rowId, image, opts) {
+    api('/api/rows/products/' + rowId).then(row => openLab(row, image, opts)).catch(fail);
+  }
+
+  // Table selection → one cockpit over a SET of products: the source strip shows only the cover
+  // thumbnail of each selected product; clicking one makes that product the active one (its runs,
+  // apply, AD number). set entry: {id, nr, name, cover}; products without an AD number are left out.
+  async function openSet(ids) {
+    let rows;
+    try { rows = await Promise.all(ids.map(id => api('/api/rows/products/' + id))); } catch (e) { fail(e); return; }
+    const set = [];
+    rows.forEach(r => {
+      const v = r.values || {};
+      const nr = Number(r.artikel_no ?? v.artikel_no);
+      if (!Number.isFinite(nr) || nr <= 0) return;
+      set.push({ id: r.id, nr, name: r.name ?? v.name ?? r.title ?? '', cover: (r.images || [])[0] ? r.images[0].name : null, row: r });
+    });
+    const skipped = rows.length - set.length;
+    if (!set.length) { toast('Image Lab: keines der Produkte hat eine Artikel-Nr.', 'err'); return; }
+    if (skipped) toast('Image Lab: ' + skipped + ' Produkt(e) ohne Artikel-Nr. ausgelassen', 'warn');
+    openLab(set[0].row, 0, { set });
+  }
+
+  // row: {id, artikel_no, name, images:[{id,name,w,h,alt}]} (images [] when from the deep-link helper)
+  // image: optional source position to preselect (lightbox → Image Lab)
+  // opts (set tool only): {set, prevHash, tool} — carried across product switches inside the set
+  function openLab(row, image, opts) {
+    opts = opts || {};
+    const set = opts.set || null;
+    const reuse = !!U || opts.reuse === true;   // already on a lab history entry → rewrite it, don't push
+    if (U) closeLab();
+    // GET /api/rows/{entity}/{id} nests the fields under `values` (title = name); flatten them here
+    // or artikel_no is undefined and POST /runs is rejected (422 "Error", 2026-11-10).
+    const v = row.values || {};
+    row = Object.assign({}, row, { artikel_no: row.artikel_no ?? v.artikel_no, name: row.name ?? v.name ?? row.title });
+    const nr = Number(row.artikel_no);
+    if (!Number.isFinite(nr) || nr <= 0) { toast('Image Lab: Produkt hat keine Artikel-Nr.', 'err'); return; }
+    const prevHash = opts.prevHash != null ? opts.prevHash : location.hash;
+    const last = lastGet();
+    const st = {
+      el: null, timer: 0, busy: false, prevHash, productId: row.id, nr,
+      images: row.images || [], uploads: [],
+      source: { i: Number.isInteger(image) && image >= 0 && image < (row.images || []).length ? image : 0 },   // {i: position} or {sha, ext} (uploaded file)
+      tool: MODE_LABEL[opts.tool] ? opts.tool : MODE_LABEL[last.tool] ? last.tool : (LAB_TOOLS[0] || {}).id,
+      runs: [], status: null, selected: null,
+      peek: null,                 // P on a result: {run, key} — the result whose original is shown, P again returns to it
+      multi: [],                  // ⌘/Strg-click: several product image positions → one multi-image run
+      excluded: new Set(),        // run ids of a group left out of Bild ersetzen (malformed outliers)
+      box: null, boxKey: null,   // drawn region [top, left, bottom, right] on the 0–1000 grid of the source
+    };
+    U = st;
+
+    // ── header ──
+    const pill = h('span', { class: 'lab-pill' }, '…');
+    const title = '🎨 Image Lab — AD-' + nr + (row.name ? ' ' + row.name : '') + (set ? ' · ' + (set.findIndex(x => x.id === row.id) + 1) + '/' + set.length + ' ausgewählt' : '');
+    const head = h('div', { class: 'lab-head' },
+      h('button', { class: 'btn lab-close', title: 'Schließen (' + K('app.escape') + ') · ' + K('lab.prev') + '/' + K('lab.next') + ': vorheriges/nächstes Bild · ' + K('lab.flip') + ': Ergebnis ↔ sein Original · ' + K('lab.select_all') + ': alle Bilder wählen', onclick: () => closeLab(true) }, '✕ Schließen'),
+      h('div', { class: 'lab-title', title }, title),
+      pill);
+
+    // ── left: sources ──
+    const strip = h('div', { class: 'lab-strip' });
+    const fileIn = h('input', { class: 'lab-filein', type: 'file', accept: 'image/*' });
+    const drop = h('div', { class: 'lab-drop', tabindex: 0 }, 'Eigenes Bild hierher ziehen oder klicken');
+    fileIn.onchange = () => { const f = fileIn.files && fileIn.files[0]; if (f) upload(f); fileIn.value = ''; };
+    drop.onclick = () => fileIn.click();
+    ['dragenter', 'dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
+    drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+    drop.addEventListener('drop', e => {
+      e.preventDefault(); drop.classList.remove('over');
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) upload(f);
+    });
+
+    async function upload(f) {
+      const fd = new FormData();
+      fd.append('image', f, f.name);
+      try {
+        const d = await api('/api/m/lab/upload', { body: fd });
+        st.uploads.push({ sha: d.sha, ext: d.ext });
+        st.source = { sha: d.sha, ext: d.ext };
+        st.selected = null;
+        paintSources(); paintStage();
+      } catch (e) { fail(e); }
+    }
+
+    const srcKey = () => st.source.sha ? 'u' + st.source.sha : 'p' + st.source.i;
+    // tool switch: hand the current tab to the next product in the set (same set, same hash)
+    function switchTo(e) {
+      if (e.id === st.productId) { st.multi = []; st.source = { i: 0 }; st.selected = null; paintSources(); paintStage(); return; }
+      openByRow(e.id, 0, { set, prevHash: st.prevHash, tool: st.tool });
+    }
+    function paintSources() {
+      strip.textContent = '';
+      if (set) {
+        set.forEach(e => {
+          const on = e.id === st.productId;
+          const cover = on ? (st.images[0] && st.images[0].name) : e.cover;
+          const cell = h('div', { class: 'lab-src' + (on && srcKey() === 'p0' ? ' sel' : '') + (on ? ' cur' : ''), title: 'AD-' + e.nr + (e.name ? ' ' + e.name : '') },
+            cover ? h('img', { src: '/f/' + cover + '?w=160', alt: '' }) : h('div', { class: 'lab-src-none' }, 'kein Bild'),
+            h('div', { class: 'lab-src-nr' }, 'AD-' + e.nr));
+          cell.onclick = () => switchTo(e);
+          strip.appendChild(cell);
+        });
+      } else st.images.forEach((im, i) => {
+        const inMulti = st.multi.includes(i);
+        const cell = h('div', { class: 'lab-src' + (st.multi.length ? (inMulti ? ' sel multi' : '') : srcKey() === 'p' + i ? ' sel' : ''), title: im.name + ' · ' + (KEYS ? KEYS.MOD : '⌘/Strg') + '-Klick: mehrere Bilder wählen · ' + K('lab.select_all') + ': alle' },
+          h('img', { src: '/f/' + im.name + '?w=160', alt: '' }));
+        cell.onclick = e => {
+          if (e.metaKey || e.ctrlKey) {
+            // start the set with the current single source, then toggle the clicked one
+            if (!st.multi.length && !st.source.sha) st.multi = [st.source.i];
+            st.multi = st.multi.includes(i) ? st.multi.filter(x => x !== i) : st.multi.concat(i).sort((a, b) => a - b);
+            if (st.multi.length === 1) { st.source = { i: st.multi[0] }; st.multi = []; }
+            else if (!st.multi.length) st.source = { i };
+          } else { st.multi = []; st.source = { i }; }
+          st.selected = null; st.box = null;
+          paintSources(); paintStage();
+        };
+        strip.appendChild(cell);
+      });
+      if (st.multi.length > 1) strip.appendChild(h('div', { class: 'lab-multi' }, st.multi.length + ' Bilder gewählt — Starten rechnet jedes einzeln, rechts als eine Karte. Klick ohne ' + (KEYS ? KEYS.MOD : '⌘/Strg') + ' = wieder ein Bild.'));
+      st.uploads.forEach(u => {
+        const cell = h('div', { class: 'lab-src' + (srcKey() === 'u' + u.sha ? ' sel' : ''), title: 'Eigenes Bild ' + u.sha.slice(0, 8) },
+          h('img', { src: '/f/' + u.sha + '.' + u.ext + '?w=160', alt: '' }));
+        cell.onclick = () => { st.multi = []; st.source = u; st.selected = null; paintSources(); paintStage(); };
+        strip.appendChild(cell);
+      });
+      if (!set && !st.images.length && !st.uploads.length) {
+        strip.appendChild(h('div', { class: 'lab-stage-empty' }, 'Dieses Produkt hat keine Bilder — oben eigenes Bild hochladen.'));
+      }
+    }
+
+    // ── left: tools (registry) + fields ──
+    const tabs = {};
+    const tabBar = h('div', { class: 'lab-tabs' });
+
+    // per product (localStorage): a dolly hidden under the plinth shows only its wheels → remove them too
+    const wheelKey = 'zwerk-lab-nowheels-' + nr;
+    const wheelIn = h('input', { type: 'checkbox' });
+    try { wheelIn.checked = localStorage.getItem(wheelKey) === '1'; } catch (e) { /* private mode */ }
+    wheelIn.onchange = () => { try { if (wheelIn.checked) localStorage.setItem(wheelKey, '1'); else localStorage.removeItem(wheelKey); } catch (e) { /* private mode */ } };
+    const wheelRow = h('label', { class: 'lab-check', title: 'Für Möbel auf einem versteckten Rollbrett, bei dem nur die Rollen zu sehen sind. Wird pro Produkt gemerkt.' },
+      wheelIn, ' Rollen gehören nicht zum Produkt (entfernen)');
+    // per product too: mirror glass shows the shoot (camera, tripod, lights) → reflect an empty white studio
+    const mirrorKey = 'zwerk-lab-mirror-' + nr;
+    const mirrorIn = h('input', { type: 'checkbox' });
+    try { mirrorIn.checked = localStorage.getItem(mirrorKey) === '1'; } catch (e) { /* private mode */ }
+    mirrorIn.onchange = () => { try { if (mirrorIn.checked) localStorage.setItem(mirrorKey, '1'); else localStorage.removeItem(mirrorKey); } catch (e) { /* private mode */ } };
+    const mirrorRow = h('label', { class: 'lab-check', title: 'Für Möbel mit Spiegel oder Spiegelglas: statt Kamera, Stativ und Studio spiegelt es nur noch hellen, leeren Raum. Tönung und Rahmen bleiben. Wird pro Produkt gemerkt.' },
+      mirrorIn, ' Spiegel neutralisieren (Studio nicht spiegeln)');
+    const fixIn = h('textarea', { class: 'lab-ta', rows: 2, placeholder: 'optional, z. B. remove the floor shadow on the left' });
+    const hintNobg = h('div', { class: 'lab-field' },
+      h('p', { class: 'lab-hint' }, 'Stellt das Produkt frei auf reines Weiß (FLUX 3 Klein). Ergebnis ist ein Bild auf weißem Grund, keine Transparenz.'),
+      wheelRow, mirrorRow,
+      h('label', {}, 'Nachbessern: was ist im Bereich falsch?'), fixIn,
+      h('p', { class: 'lab-hint' }, 'Nachbessern: ein fertiges Ergebnis rechts auswählen und dort einen Bereich aufziehen, wo der Hintergrund nicht sauber entfernt ist. Nur dieser Bereich wird neu gerechnet — alles außerhalb bleibt pixelgenau wie im Ergebnis.'));
+
+    const ta = h('textarea', { class: 'lab-ta', rows: 3, placeholder: 'Was soll sich am Bild ändern? (Englisch funktioniert am besten)' });
+    const editField = h('div', { class: 'lab-field' }, h('label', {}, 'Bild bearbeiten'), ta,
+      h('p', { class: 'lab-hint' }, 'Optional: im Bild einen Bereich aufziehen — die Änderung bezieht sich dann auf diesen Bereich.'));
+
+    const targetIn = h('input', { class: 'lab-in', placeholder: 'z. B. die Tischplatte / the desk top' });
+    const valueIn = h('input', { class: 'lab-in', placeholder: 'z. B. Salbeigrün (optional)' });
+    const hexIn = h('input', { class: 'lab-in', placeholder: '#8a9a5b (optional, für exakten Farbton)' });
+    const extraIn = h('textarea', { class: 'lab-ta', rows: 2, placeholder: 'optional' });
+    const swatch = h('span', { class: 'lab-swatch', title: 'Farbvorschau' });
+    const swDrop = h('div', { class: 'lab-drop' }, 'Farbkarte hierher ziehen oder klicken — Farbe wird gemittelt');
+    const swIn = h('input', { class: 'lab-filein', type: 'file', accept: 'image/*' });
+    if (last.hex) hexIn.value = last.hex;
+    if (last.target) targetIn.value = last.target;
+    if (last.value) valueIn.value = last.value;
+    function paintSwatch() { const v = (hexIn.value || '').trim(); swatch.style.background = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(v) ? v : 'transparent'; }
+    hexIn.oninput = paintSwatch;
+    swDrop.onclick = () => swIn.click();
+    swIn.onchange = () => { const f = swIn.files && swIn.files[0]; if (f) swatchFile(f); swIn.value = ''; };
+    ['dragenter', 'dragover'].forEach(ev => swDrop.addEventListener(ev, e => { e.preventDefault(); e.stopPropagation(); swDrop.classList.add('over'); }));
+    swDrop.addEventListener('dragleave', () => swDrop.classList.remove('over'));
+    swDrop.addEventListener('drop', e => {
+      e.preventDefault(); e.stopPropagation(); swDrop.classList.remove('over');
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) swatchFile(f);
+    });
+    function swatchFile(f) {
+      if (!f.type || f.type.indexOf('image/') !== 0) { toast('Das ist kein Bild.', 'warn'); return; }
+      const url = URL.createObjectURL(f);
+      const img = new Image();
+      img.onload = () => {
+        let hex = null;
+        try { hex = swatchHex(img); } catch (e) { /* cross-origin canvas — cannot happen with objectURL */ }
+        URL.revokeObjectURL(url);
+        if (!hex) { toast('Aus diesem Bild ist keine Farbe zu lesen.', 'warn'); return; }
+        hexIn.value = hex;
+        paintSwatch();
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); toast('Dieses Bild konnte nicht gelesen werden.', 'warn'); };
+      img.src = url;
+    }
+    // Mean colour of the central 60 % of the swatch, skipping transparent pixels (from imagelab.js).
+    function swatchHex(img) {
+      const w = img.naturalWidth, ht = img.naturalHeight;
+      const c = document.createElement('canvas');
+      c.width = w; c.height = ht;
+      const g = c.getContext('2d');
+      g.drawImage(img, 0, 0);
+      const x0 = Math.floor(w * 0.2), y0 = Math.floor(ht * 0.2);
+      const cw = Math.max(1, Math.floor(w * 0.6)), ch = Math.max(1, Math.floor(ht * 0.6));
+      const px = g.getImageData(x0, y0, cw, ch).data;
+      let r = 0, gg = 0, b = 0, n = 0;
+      for (let i = 0; i < px.length; i += 4) {
+        if (px[i + 3] === 0) continue;
+        r += px[i]; gg += px[i + 1]; b += px[i + 2]; n += 1;
+      }
+      if (!n) return null;
+      const h2 = v => { const s = Math.round(v / n).toString(16); return s.length < 2 ? '0' + s : s; };
+      return ('#' + h2(r) + h2(gg) + h2(b)).toUpperCase();
+    }
+    const colorField = h('div', { class: 'lab-field' },
+      h('label', {}, 'Was umfärben?'), targetIn,
+      h('label', {}, 'Farbname (optional)'), valueIn,
+      h('label', {}, 'Farbe (Hex)'),
+      h('div', { class: 'lab-colorrow' }, swatch, hexIn), swDrop,
+      h('label', {}, 'Zusatz (optional)'), extraIn);
+
+    const colorHint = h('p', { class: 'lab-hint' }, 'Mit Hex: Klein markiert die Fläche, die Farbe wird exakt auf die Originalpixel gerechnet. Nur Farbname: Klein färbt direkt um (Farbton ungefähr). Tipp: im Bild einen Bereich aufziehen — mit Hex bleibt alles außerhalb garantiert unverändert.');
+
+    const stepsIn = h('input', { class: 'lab-in', type: 'number', min: 1, max: 60, value: 16 });
+    const seedIn = h('input', { class: 'lab-in', type: 'number', placeholder: 'zufällig' });
+    const adv = h('details', { class: 'lab-adv' },
+      h('summary', {}, 'Erweitert'),
+      h('div', { class: 'lab-advrow' }, h('label', {}, 'Steps'), stepsIn),
+      h('div', { class: 'lab-advrow' }, h('label', {}, 'Seed'), seedIn));
+
+    const go = h('button', { class: 'btn primary', 'data-submit': '', title: 'Starten (' + K('dialog.submit') + ')', onclick: start }, 'Starten');
+    // feedback right under the button — visible even if the toast is missed
+    const goMsg = h('p', { class: 'lab-gomsg' });
+    // Starten shows the loader while a run of this product is queued/running (or the POST is in flight)
+    let posting = false;
+    function paintGo() {
+      const active = posting || st.runs.some(r => r.status === 'pending' || r.status === 'running');
+      if (active === go.disabled && go.firstChild) return;
+      go.disabled = active;
+      go.textContent = '';
+      if (active) go.appendChild(h('span', { class: 'lab-go-busy' }, loader('sm'), posting ? 'Wird eingereiht …' : 'Läuft …'));
+      else go.appendChild(document.createTextNode('Starten'));
+    }
+    const say = (msg, kind) => { goMsg.textContent = msg; goMsg.className = 'lab-gomsg' + (kind ? ' ' + kind : ''); };
+
+    // one field block per tool id in the registry; a tool the registry gains without a block here gets
+    // the plain edit field, so a new entry can never crash the cockpit.
+    const fields = { freisteller: h('div', { class: 'lab-field' }, hintNobg), bearbeiten: editField, umfaerben: h('div', { class: 'lab-field' }, colorField, colorHint) };
+    const fieldBox = h('div', {}, fields[st.tool] || editField);
+    function setMode(m) {
+      if (!MODE_LABEL[m]) m = (LAB_TOOLS[0] || {}).id;   // an unknown/legacy id was never in the registry
+      st.tool = m;
+      Object.keys(tabs).forEach(k => tabs[k].classList.toggle('on', k === m));
+      fieldBox.textContent = '';
+      fieldBox.appendChild(fields[m] || editField);
+      if (stageView && stageView.isConnected) paintStage();   // the box tool is on for Bearbeiten / Umfärben only
+    }
+    // (re)build the tool tabs from the registry — also called again when the /tools fetch lands late
+    function rebuildTabs() {
+      tabBar.textContent = '';
+      LAB_TOOLS.forEach(t => {
+        tabs[t.id] = h('button', { class: 'btn', onclick: () => setMode(t.id) }, MODE_LABEL[t.id] || t.id);
+        tabBar.appendChild(tabs[t.id]);
+      });
+      setMode(st.tool);
+    }
+    st.rebuildTabs = rebuildTabs;
+
+    const left = h('div', { class: 'lab-left' }, strip, drop, fileIn, tabBar, fieldBox, adv, go, goMsg);
+
+    // ── right: stage + queue ──
+    const stageBar = h('div', { class: 'lab-stagebar' });
+    const stageView = h('div', { class: 'lab-stageview' });
+    const infoLine = h('div', { class: 'lab-info' });
+    const queue = h('div', { class: 'lab-queue' });
+    const main = h('div', { class: 'lab-main' }, stageBar, stageView, infoLine);
+
+    // ── pixel + data size of what the stage shows (GET /info; a stale answer is dropped) ──
+    const fmtBytes = n => n >= 1048576 ? (n / 1048576).toLocaleString('de-DE', { maximumFractionDigits: 1 }) + ' MB'
+      : Math.max(1, Math.round(n / 1024)).toLocaleString('de-DE') + ' KB';
+    let infoSeq = 0;
+    function paintInfo(q) {
+      const seq = ++infoSeq;
+      infoLine.textContent = q ? '…' : '';
+      if (!q) return;
+      api('/api/m/lab/info?' + q).then(d => {
+        if (seq !== infoSeq || !U || U !== st) return;
+        let t = d.w + ' × ' + d.h + ' px · ' + fmtBytes(d.bytes) + ' ' + String(d.format || '').toUpperCase();
+        if (d.jpg_bytes != null) t += ' · als JPG (Übernehmen) ' + fmtBytes(d.jpg_bytes);
+        infoLine.textContent = '';
+        infoLine.appendChild(h('div', {}, t));
+        if (d.name) infoLine.appendChild(h('div', { class: 'lab-info-file' }, h('b', {}, d.name), d.path ? ' — ' + d.path : ''));
+      }).catch(() => { if (seq === infoSeq) infoLine.textContent = ''; });
+    }
+
+    // ── instant mirror: on the shown result (chains edits) or on the selected source ──
+    async function mirror(op) {
+      const body = { artikel_no: nr, op };
+      const shown = st.selected != null && st.runs.find(r => r.run_id === st.selected && r.status === 'done');
+      if (shown) body.run_id = shown.run_id;
+      else if (st.multi.length > 1) body.images = st.multi.slice();
+      else if (st.source.sha) body.upload_sha = st.source.sha;
+      else if (st.images[st.source.i]) body.image = st.source.i;
+      else { warn('Kein Bild ausgewählt.'); return; }
+      try {
+        const d = await api('/api/m/lab/transform', { body });
+        st.selected = d.run_id;
+        await refresh();
+      } catch (e) { fail(e); }
+    }
+    const mirrorBtns = () => [
+      h('span', { class: 'lab-sp' }),
+      h('button', { class: 'btn sm', title: 'Links ↔ rechts spiegeln', onclick: () => mirror('flip_h') }, '⇋ Horizontal spiegeln'),
+      h('button', { class: 'btn sm', title: 'Oben ↕ unten spiegeln', onclick: () => mirror('flip_v') }, '⇵ Vertikal spiegeln')];
+
+    // ── region box: drag on the SOURCE picture (Bearbeiten / Umfärben); sent as bbox on 0–1000 ──
+    const boxEl = h('div', { class: 'lab-box' });
+    let boxImg = null;
+    function placeBox() {
+      const img = boxImg;
+      if (!st.box || !img || !img.isConnected || !img.naturalWidth) { boxEl.remove(); return; }
+      const r = img.getBoundingClientRect(), p = stageView.getBoundingClientRect();
+      const [t, l, b, rr] = st.box;
+      boxEl.style.left = (r.left - p.left + l / 1000 * r.width) + 'px';
+      boxEl.style.top = (r.top - p.top + t / 1000 * r.height) + 'px';
+      boxEl.style.width = ((rr - l) / 1000 * r.width) + 'px';
+      boxEl.style.height = ((b - t) / 1000 * r.height) + 'px';
+      if (!boxEl.isConnected) stageView.appendChild(boxEl);
+    }
+    if (window.ResizeObserver) new ResizeObserver(() => placeBox()).observe(stageView);
+    function armBox(img, key) {
+      boxImg = img;
+      img.classList.add('boxable');
+      img.draggable = false;
+      img.title = 'Bereich aufziehen (optional)';
+      img.addEventListener('load', placeBox);
+      img.addEventListener('pointerdown', e => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        const r = img.getBoundingClientRect();
+        const g = (x, y) => [Math.round(Math.min(1000, Math.max(0, (y - r.top) / r.height * 1000))),
+          Math.round(Math.min(1000, Math.max(0, (x - r.left) / r.width * 1000)))];
+        const [y0, x0] = g(e.clientX, e.clientY);
+        img.setPointerCapture(e.pointerId);
+        const move = ev => {
+          const [y1, x1] = g(ev.clientX, ev.clientY);
+          st.box = [Math.min(y0, y1), Math.min(x0, x1), Math.max(y0, y1), Math.max(x0, x1)];
+          st.boxKey = key;
+          placeBox();
+        };
+        const up = () => {
+          img.removeEventListener('pointermove', move); img.removeEventListener('pointerup', up);
+          if (st.box && (st.box[2] - st.box[0] < 10 || st.box[3] - st.box[1] < 10)) st.box = null;   // a click is no box
+          paintStage();
+        };
+        img.addEventListener('pointermove', move); img.addEventListener('pointerup', up);
+      });
+    }
+
+    function paintStage() {
+      stageBar.textContent = '';
+      stageView.textContent = '';
+      boxImg = null;
+      let run = null;
+      if (st.selected != null) run = st.runs.find(r => r.run_id === st.selected && r.status === 'done') || null;
+      st.painted = run ? run.run_id : null;
+      // a box belongs to the picture it was drawn on: the source ('p0', 'u<sha>') or a result ('r<id>')
+      if (st.box && st.boxKey !== (run ? 'r' + run.run_id : srcKey())) st.box = null;
+      if (run) {
+        const img = h('img', { class: 'lab-stage-img on-white', src: '/api/m/lab/view/' + run.run_id, alt: '' });
+        // Nachbessern: a box on the RESULT → Starten re-renders only that box from this result
+        stageBar.appendChild(h('span', { class: 'lab-hint' }, st.box ? 'Nachbessern: Bereich gesetzt — Starten rechnet nur ihn neu' : 'Nachbessern: Bereich im Ergebnis aufziehen'));
+        if (st.box) stageBar.appendChild(h('button', { class: 'btn sm', onclick: () => { st.box = null; paintStage(); } }, 'Bereich löschen'));
+        mirrorBtns().forEach(b => stageBar.appendChild(b));
+        stageBar.appendChild(replaceBtn(run));
+        stageView.appendChild(img);
+        armBox(img, 'r' + run.run_id); placeBox();
+        paintInfo('run=' + run.run_id);
+        return;
+      }
+      if (st.multi.length > 1) {
+        mirrorBtns().forEach(b => stageBar.appendChild(b));
+        stageView.appendChild(h('div', { class: 'lab-multigrid' }, ...st.multi.filter(i => st.images[i]).map(i =>
+          h('img', { src: '/f/' + st.images[i].name + '?w=480', alt: '', title: 'Bild ' + (i + 1) }))));
+        infoLine.textContent = st.multi.length + ' Bilder gewählt';
+        infoSeq++;
+        return;
+      }
+      let url = null, sha = null;
+      if (st.source.sha) { url = '/f/' + st.source.sha + '.' + st.source.ext; sha = st.source.sha; }
+      else if (st.images[st.source.i]) { url = '/f/' + st.images[st.source.i].name; sha = st.images[st.source.i].name.split('.')[0]; }
+      if (url) {
+        if (st.tool !== 'freisteller') {
+          stageBar.appendChild(h('span', { class: 'lab-hint' }, st.box ? 'Bereich gesetzt' : 'Bereich: im Bild aufziehen (optional)'));
+          if (st.box) stageBar.appendChild(h('button', { class: 'btn sm', onclick: () => { st.box = null; paintStage(); } }, 'Bereich löschen'));
+        }
+        mirrorBtns().forEach(b => stageBar.appendChild(b));
+        const img = h('img', { class: 'lab-stage-img on-white', src: url, alt: '' });
+        stageView.appendChild(img);
+        if (st.tool !== 'freisteller') { armBox(img, srcKey()); placeBox(); }
+      } else stageView.appendChild(h('div', { class: 'lab-stage-empty' }, 'Kein Bild ausgewählt.'));
+      paintInfo(sha ? 'sha=' + encodeURIComponent(sha) : null);
+    }
+
+    async function deleteRun(id, btn) {
+      if (!await ask('Lauf #' + id + ' und sein Bild löschen?', 'Löschen')) return;
+      // visible at once: button busy, tile dimmed — the DELETE can take a moment while the worker is busy
+      const tile = btn?.closest('.lab-tile');
+      if (btn) { btn.disabled = true; btn.textContent = 'Löscht …'; }
+      tile?.classList.add('deleting');
+      try {
+        await api('/api/m/lab/runs/' + id, { method: 'DELETE' });
+        st.runs = st.runs.filter(r => r.run_id !== id);
+        if (st.selected === id) st.selected = null;
+        paintStage(); paintQueue(); tick();
+        pushUndo(() => api('/api/m/lab/runs/' + id + '/restore', { body: {} }), 'Lauf #' + id + ' gelöscht');
+      } catch (e) {
+        if (btn) { btn.disabled = false; btn.textContent = 'Löschen'; }
+        tile?.classList.remove('deleting');
+        fail(e);
+      }
+    }
+    async function deleteGroup(runs, btn) {
+      if (!await ask(runs.length + ' Läufe (' + runs.map(r => '#' + r.run_id).join(', ') + ') und ihre Bilder löschen?', 'Löschen')) return;
+      const tile = btn?.closest('.lab-tile');
+      if (btn) { btn.disabled = true; btn.textContent = 'Löscht …'; }
+      tile?.classList.add('deleting');
+      let failed = null;
+      for (const r of runs) {
+        try { await api('/api/m/lab/runs/' + r.run_id, { method: 'DELETE' }); st.runs = st.runs.filter(x => x.run_id !== r.run_id); if (st.selected === r.run_id) st.selected = null; }
+        catch (e) { failed = e; }
+      }
+      if (failed) { tile?.classList.remove('deleting'); if (btn) { btn.disabled = false; btn.textContent = 'Löschen'; } fail(failed); }
+      else {
+        const gone = runs.map(r => r.run_id);
+        pushUndo(async () => { for (const rid of gone) await api('/api/m/lab/runs/' + rid + '/restore', { body: {} }); }, runs.length + ' Läufe gelöscht');
+      }
+      paintStage(); paintQueue(); tick();
+    }
+    // several runs of one group → one batch (Undo restores all of them)
+    async function applyMany(ids, as) {
+      if (!ids.length) { warn('Kein Ergebnis ausgewählt.'); return; }
+      try {
+        const d = ids.length === 1 ? await api('/api/m/lab/runs/' + ids[0] + '/apply', { body: { as } })
+          : await api('/api/m/lab/apply-many', { body: { run_ids: ids, as } });
+        pushUndo(d.batch, ids.length + (ids.length === 1 ? ' Bild' : ' Bilder') + (as === 'replace' ? ' ersetzt' : ' hinzugefügt') + ' (AD-' + d.artikel_no + ')');
+        try {
+          const row2 = await api('/api/rows/products/' + st.productId);
+          st.images = row2.images || [];
+          paintSources();
+        } catch (e) { /* strip refresh is best effort */ }
+        tick();
+      } catch (e) { fail(e); }
+    }
+    async function stopRun(id) {
+      try { await api('/api/m/lab/runs/' + id + '/cancel', { body: {} }); tick(); } catch (e) { fail(e); }
+    }
+    async function applyRun(id, as) {
+      try {
+        const d = await api('/api/m/lab/runs/' + id + '/apply', { body: { as } });
+        pushUndo(d.batch, 'Bild übernommen (AD-' + d.artikel_no + ')');
+        try {
+          const row2 = await api('/api/rows/products/' + st.productId);
+          st.images = row2.images || [];
+          paintSources();
+        } catch (e) { /* strip refresh is best effort */ }
+        tick();
+      } catch (e) { fail(e); }
+    }
+    async function newProduct(id) {
+      if (!await ask('Neues Produkt aus Lauf #' + id + ' anlegen?', 'Anlegen', false)) return;
+      try {
+        const d = await api('/api/m/lab/runs/' + id + '/new-product', { body: {} });
+        pushUndo(d.batch, 'AD-' + d.artikel_no + ' angelegt');
+        closeLab();
+        openDetail('products', d.product_id, false, `AD-${d.artikel_no}`);
+      } catch (e) { fail(e); }
+    }
+
+    // replaces the product image this run was made from (an upload source → server refuses with a hint)
+    const replaceBtn = run => h('button', { class: 'btn sm primary', title: 'Ersetzt das Ausgangsbild dieses Laufs (' + K('edit.undo') + ' macht es rückgängig)', onclick: ev => { ev.stopPropagation(); applyRun(run.run_id, 'replace'); } }, 'Bild ersetzen');
+
+    function tile(run) {
+      const kids = [];
+      if (run.status === 'done') {
+        kids.push(h('div', { class: 'lab-thumb' }, h('img', { src: '/api/m/lab/view/' + run.run_id, alt: '' })));
+      }
+      let lbl = run.tool === 'flip' ? 'Gespiegelt ' + (OP_LABEL[run.params && run.params.op] || '') : (RUN_LABEL[run.tool] || run.tool);
+      if (run.tool !== 'flip' && run.params && run.params.from_run) lbl += ' · Nachbessern #' + run.params.from_run;
+      const top = [h('b', {}, lbl),
+        h('span', { class: 'lab-time' }, (run.created_at || '').slice(11, 16)),
+        h('span', { class: 'lab-chip lab-st-' + run.status }, STATUS_LABEL[run.status] || run.status)];
+      if ((run.actor || '').indexOf('mcp:') === 0) top.push(h('span', { class: 'lab-mcp' }, 'via MCP'));
+      const info = [h('div', { class: 'lab-trow' }, ...top)];
+      // the words that drove the run: the user's own prompt/note; older runs: the edit text or colour pick
+      const pp = run.params || {};
+      const used = pp.user_prompt || (run.tool === 'bearbeiten' ? pp.prompt : null) ||
+        (run.tool === 'umfaerben' && pp.target ? pp.target + ' → ' + (pp.value || pp.hex || '') : null);
+      if (used) info.push(h('div', { class: 'lab-prompt', title: used }, used));
+      if (pp.no_wheels) info.push(h('div', { class: 'lab-phase' }, 'ohne Rollen'));
+      if (pp.mirror_clean) info.push(h('div', { class: 'lab-phase' }, 'Spiegel neutral'));
+      if (run.phase && run.status !== 'done') info.push(h('div', { class: 'lab-phase' }, run.phase));
+      if (run.error) info.push(h('div', { class: 'lab-err' }, run.error));
+      const acts = [];
+      if (run.status === 'pending' || run.status === 'running') {
+        acts.push(h('button', { class: 'btn sm danger', onclick: () => stopRun(run.run_id) }, 'Stopp'));
+      }
+      const dls = [];
+      if (run.status === 'done') {
+        acts.push(h('button', { class: 'btn sm', onclick: () => applyRun(run.run_id, 'append') }, 'Zu den Bildern hinzufügen'));
+        if (run.tool === 'umfaerben') acts.push(h('button', { class: 'btn sm', onclick: () => newProduct(run.run_id) }, 'Als neues Produkt anlegen'));
+        acts.push(replaceBtn(run));
+        dls.push(h('a', { class: 'btn sm', href: '/api/m/lab/view/' + run.run_id + '?dl=jpg', download: 'AD-' + run.artikel_no + '-lab-' + run.run_id + '.jpg' }, 'JPG'));
+        dls.push(h('a', { class: 'btn sm', href: '/api/m/lab/view/' + run.run_id + '?dl=png', download: 'AD-' + run.artikel_no + '-lab-' + run.run_id + '.png' }, 'PNG'));
+      }
+      if (run.status !== 'pending' && run.status !== 'running') {
+        dls.push(h('span', { class: 'lab-sp' }));
+        dls.push(h('button', { class: 'btn sm danger', title: 'Lauf und Bild löschen', onclick: ev => { ev.stopPropagation(); deleteRun(run.run_id, ev.currentTarget); } }, 'Löschen'));
+      }
+      if (acts.length) info.push(h('div', { class: 'lab-tacts' }, ...acts));
+      if (dls.length) info.push(h('div', { class: 'lab-tacts' }, ...dls));
+      kids.push(h('div', { class: 'lab-tinfo' }, ...info));
+      const t = h('div', { class: 'lab-tile ' + run.status + (st.selected === run.run_id ? ' sel' : '') }, ...kids);
+      if (run.status === 'done') t.onclick = () => { st.selected = run.run_id; paintStage(); paintQueue(); };
+      return t;
+    }
+    // one card per multi-image run: a thumb per image (click = inspect on the stage, ✓/✕ = in/out of Bild ersetzen)
+    function groupTile(runs) {
+      runs = runs.slice().sort((a, b) => a.run_id - b.run_id);
+      const r0 = runs[0];
+      const done = runs.filter(r => r.status === 'done');
+      const active = runs.filter(r => r.status === 'pending' || r.status === 'running');
+      const picked = done.filter(r => !st.excluded.has(r.run_id));
+      let lbl = r0.tool === 'flip' ? 'Gespiegelt ' + (OP_LABEL[r0.params && r0.params.op] || '') : (RUN_LABEL[r0.tool] || r0.tool);
+      lbl += ' · ' + runs.length + ' Bilder';
+      const stat = active.length ? 'running' : done.length === runs.length ? 'done' : done.length ? 'done' : (runs.find(r => r.status === 'error') ? 'error' : 'cancelled');
+      const top = [h('b', {}, lbl), h('span', { class: 'lab-time' }, (r0.created_at || '').slice(11, 16)),
+        h('span', { class: 'lab-chip lab-st-' + stat }, done.length + '/' + runs.length + ' fertig')];
+      if ((r0.actor || '').indexOf('mcp:') === 0) top.push(h('span', { class: 'lab-mcp' }, 'via MCP'));
+      const kids = [h('div', { class: 'lab-trow' }, ...top)];
+      const pp = r0.params || {};
+      const used = pp.user_prompt || (r0.tool === 'bearbeiten' ? pp.prompt : null) || (r0.tool === 'umfaerben' && pp.target ? pp.target + ' → ' + (pp.value || pp.hex || '') : null);
+      if (used) kids.push(h('div', { class: 'lab-prompt', title: used }, used));
+      if (pp.no_wheels) kids.push(h('div', { class: 'lab-phase' }, 'ohne Rollen'));
+      if (pp.mirror_clean) kids.push(h('div', { class: 'lab-phase' }, 'Spiegel neutral'));
+      const run1 = active.find(r => r.status === 'running') || active[0];
+      if (run1 && run1.phase) kids.push(h('div', { class: 'lab-phase' }, 'Bild ' + (runs.indexOf(run1) + 1) + ': ' + run1.phase));
+      const thumbs = runs.map((r, k) => {
+        const nrTxt = 'Bild ' + ((r.params && Number.isInteger(r.params.image) ? r.params.image : k) + 1);
+        if (r.status !== 'done') {
+          return h('div', { class: 'lab-gthumb wait' + (r.status === 'error' ? ' err' : ''), title: nrTxt + ' · ' + (STATUS_LABEL[r.status] || r.status) + (r.error ? ': ' + r.error : '') },
+            r.status === 'error' ? 'Fehler' : r.status === 'cancelled' ? 'ab' : '…');
+        }
+        const out = st.excluded.has(r.run_id);
+        const pick = h('button', { class: 'lab-gpick', title: out ? 'Ausgeschlossen — Klick: wieder mit ersetzen' : 'Wird ersetzt — Klick: ausschließen' }, out ? '✕' : '✓');
+        pick.onclick = ev => { ev.stopPropagation(); if (out) st.excluded.delete(r.run_id); else st.excluded.add(r.run_id); paintQueue(); };
+        const th = h('div', { class: 'lab-gthumb' + (st.selected === r.run_id ? ' sel' : '') + (out ? ' out' : ''), title: nrTxt + ' · Lauf #' + r.run_id + ' — Klick: groß ansehen' },
+          h('img', { src: '/api/m/lab/view/' + r.run_id, alt: '' }), pick);
+        th.onclick = ev => { ev.stopPropagation(); st.selected = r.run_id; paintStage(); paintQueue(); };
+        return th;
+      });
+      kids.push(h('div', { class: 'lab-gthumbs' }, ...thumbs));
+      const errs = runs.filter(r => r.error);
+      if (errs.length) kids.push(h('div', { class: 'lab-err' }, errs.map(r => '#' + r.run_id + ': ' + r.error).join(' · ')));
+      const acts = [];
+      if (active.length) acts.push(h('button', { class: 'btn sm danger', onclick: async () => { for (const r of active) await stopRun(r.run_id); } }, 'Alle stoppen'));
+      if (done.length) {
+        const ids = picked.map(r => r.run_id);
+        acts.push(h('button', { class: 'btn sm', disabled: !ids.length, onclick: () => applyMany(ids, 'append') }, 'Zu den Bildern hinzufügen (' + ids.length + ')'));
+        acts.push(h('button', { class: 'btn sm primary', disabled: !ids.length, title: 'Ersetzt die Ausgangsbilder aller ✓-Ergebnisse auf einmal (ein Rückgängig stellt alle wieder her)', onclick: ev => { ev.stopPropagation(); applyMany(ids, 'replace'); } }, 'Bild ersetzen (' + ids.length + ')'));
+      }
+      if (acts.length) kids.push(h('div', { class: 'lab-tacts' }, ...acts));
+      if (!active.length) kids.push(h('div', { class: 'lab-tacts' }, h('span', { class: 'lab-sp' }),
+        h('button', { class: 'btn sm danger', title: 'Alle Läufe dieser Karte und ihre Bilder löschen', onclick: ev => { ev.stopPropagation(); deleteGroup(runs, ev.currentTarget); } }, 'Löschen')));
+      return h('div', { class: 'lab-tile lab-gtile ' + stat + (runs.some(r => r.run_id === st.selected) ? ' sel' : '') }, ...kids);
+    }
+    function paintQueue() {
+      queue.textContent = '';
+      if (!st.runs.length) { queue.appendChild(h('div', { class: 'lab-queue-empty' }, 'Noch keine Läufe für dieses Produkt.')); return; }
+      // runs arrive newest first; a group is placed where its newest member is
+      const groups = {};
+      st.runs.forEach(r => { const g = r.params && r.params.group; if (g) (groups[g] = groups[g] || []).push(r); });
+      const seen = new Set();
+      st.runs.forEach(r => {
+        const g = r.params && r.params.group;
+        if (!g || groups[g].length < 2) { queue.appendChild(tile(r)); return; }
+        if (seen.has(g)) return;
+        seen.add(g);
+        queue.appendChild(groupTile(groups[g]));
+      });
+    }
+
+    function paintStatus() {
+      const s = st.status;
+      pill.classList.remove('off', 'on', 'busy');
+      if (!s) return;
+      if (!s.enabled) { pill.textContent = 'Engine aus'; pill.classList.add('off'); return; }
+      const gpu = s.comfy_up ? ' · ' + (s.device || 'GPU') + ' · ' + (s.vram_free_gb != null ? s.vram_free_gb : '?') + '/' + (s.vram_total_gb != null ? s.vram_total_gb : '?') + ' GB frei' : '';
+      if (s.running > 0) { pill.textContent = 'läuft' + gpu; pill.classList.add('busy'); }
+      else { pill.textContent = (s.worker_alive ? 'bereit' : 'Engine startet') + gpu; pill.classList.add('on'); }
+    }
+
+    async function start() {
+      const body = { artikel_no: nr, tool: st.tool };
+      // a box drawn on a shown result = Nachbessern from that result (only the box changes)
+      const fix = st.box && /^r\d+$/.test(st.boxKey || '') && st.selected === Number(st.boxKey.slice(1));
+      if (fix) { body.from_run = st.selected; body.bbox = st.box; }
+      else if (st.multi.length > 1) body.images = st.multi.slice();
+      else if (st.source.sha) body.upload_sha = st.source.sha; else body.image = st.source.i;
+      if (st.tool === 'freisteller' && fix && fixIn.value.trim()) body.prompt = fixIn.value.trim();
+      if (st.tool === 'freisteller' && !fix && wheelIn.checked) body.no_wheels = true;
+      if (st.tool === 'freisteller' && !fix && mirrorIn.checked) body.mirror_clean = true;
+      if (st.tool === 'bearbeiten') {
+        if (!ta.value.trim()) { warn('Was soll sich am Bild ändern? (Prompt fehlt)'); return; }
+        body.prompt = ta.value.trim();
+      }
+      if (st.tool === 'umfaerben') {
+        if (!targetIn.value.trim()) { warn('Sag zuerst, was umgefärbt werden soll.'); return; }
+        if (!hexIn.value.trim() && !valueIn.value.trim()) { warn('Eine Farbe fehlt: Hex oder Farbname.'); return; }
+        body.target = targetIn.value.trim();
+        body.value = valueIn.value.trim();
+        body.hex = hexIn.value.trim();
+        body.extra = extraIn.value.trim();
+      }
+      if (!fix && st.tool !== 'freisteller' && st.box && st.boxKey === srcKey()) body.bbox = st.box;
+      const steps = parseInt(stepsIn.value, 10);
+      if (steps >= 1 && steps <= 60) body.steps = steps;
+      const seed = parseInt(seedIn.value, 10);
+      if (Number.isFinite(seed)) body.seed = seed;
+      posting = true; go.disabled = false; paintGo();
+      say('Wird eingereiht …', ''); notifyAsk();
+      try {
+        const d = await api('/api/m/lab/runs', { body });
+        const what = d.run_ids && d.run_ids.length > 1 ? d.run_ids.length + ' Bilder (Läufe #' + d.run_ids[0] + '–#' + d.run_ids[d.run_ids.length - 1] + ')' : 'Lauf #' + d.run_id;
+        say(what + ' eingereiht (Position ' + d.queue_position + ') — Fortschritt rechts in der Warteschlange.', 'ok');
+        toast(what + ' eingereiht (Position ' + d.queue_position + ')');
+        lastSet({ tool: st.tool, target: body.target || '', value: body.value || '', hex: body.hex || '' });
+        await refresh();
+      } catch (e) {
+        // a non-JSON error body (e.g. 422 from the JSON extractor) leaves e.message empty → an empty toast
+        const why = 'Nicht gestartet: ' + (e.message && e.message !== 'Error' ? e.message : 'Server antwortete ' + (e.status || '?'));
+        say(why, 'err');
+        toast(why, 'err');
+      } finally { posting = false; go.disabled = false; paintGo(); }
+    }
+    function warn(msg) { say(msg, 'warn'); toast(msg, 'warn'); }
+
+    async function tick() {
+      if (!U || U !== st || st.busy) return;
+      st.busy = true;
+      try {
+        const both = await Promise.all([
+          api('/api/m/lab/status'),
+          api('/api/m/lab/runs?artikel_no=' + nr + '&limit=100'),
+        ]);
+        st.status = both[0];
+        const wasActive = new Set(st.runs.filter(r => r.status === 'pending' || r.status === 'running').map(r => r.run_id));
+        st.runs = both[1].runs || [];
+        // a generation that just finished becomes the main image
+        const fin = st.runs.find(r => r.status === 'done' && wasActive.has(r.run_id));
+        if (fin) st.selected = fin.run_id;
+        // finished runs → system notification when zwerk is not in front (desktop app + browser, sysNotify in app.js)
+        st.runs.filter(r => wasActive.has(r.run_id) && (r.status === 'done' || r.status === 'error')).forEach(r => {
+          const what = RUN_LABEL[r.tool] || r.tool;
+          sysNotify(r.status === 'done' ? '🎨 Image Lab fertig' : '🎨 Image Lab Fehler', 'AD-' + nr + ' · ' + what + ' #' + r.run_id);
+        });
+        paintStatus();
+        paintGo();
+        paintQueue();
+        // a selected run that only now arrived (e.g. a mirror result) → show it
+        if (st.selected != null && st.painted !== st.selected && st.runs.some(r => r.run_id === st.selected && r.status === 'done')) paintStage();
+      } catch (e) { /* keep the last paint; next tick retries */ } finally { st.busy = false; }
+    }
+    // Cmd/Ctrl+Z (app.js) undid something → reload the product's pictures and the queue
+    st.onUndone = async () => {
+      if (U !== st) return;
+      try { const row2 = await api('/api/rows/products/' + st.productId); st.images = row2.images || []; paintSources(); } catch (e) { /* best effort */ }
+      refresh();
+    };
+    document.addEventListener('zw:undone', st.onUndone);
+    // tick() skips while a poll is in flight; refresh() waits for it, then repaints for sure.
+    async function refresh() {
+      for (let i = 0; i < 20 && st.busy; i++) await new Promise(r => setTimeout(r, 100));
+      await tick();
+      paintStage(); paintQueue();
+    }
+
+    // the source picture a run was made from (chains keep the original source_sha) → st.source, or null
+    function sourceOf(run) {
+      const sha = run.source_sha || '';
+      const i = st.images.findIndex(im => im.name.split('.')[0] === sha);
+      if (i >= 0) return { i };
+      const u = st.uploads.find(x => x.sha === sha);
+      if (u) return u;
+      const pos = run.params && run.params.image;
+      if (!(run.params && run.params.upload_sha) && Number.isInteger(pos) && st.images[pos]) return { i: pos };
+      return null;
+    }
+    // P key: a shown result → ITS original (e.g. Bild 2 of a 7-image card → product image 2); P again →
+    // back to that result. Nothing shown → newest finished run (runs arrive newest first).
+    st.toggle = () => {
+      const done = id => st.runs.some(r => r.run_id === id && r.status === 'done');
+      if (st.selected != null) {
+        const run = st.runs.find(r => r.run_id === st.selected);
+        const src = run && sourceOf(run);
+        if (src) { st.multi = []; st.source = src; st.peek = { run: st.selected, key: srcKey() }; }
+        st.selected = null;
+      } else if (st.peek && st.peek.key === srcKey() && !st.multi.length && done(st.peek.run)) {
+        st.selected = st.peek.run; st.peek = null;
+      } else {
+        const n = st.runs.find(r => r.status === 'done'); if (!n) return;
+        st.selected = n.run_id; st.peek = null;
+      }
+      paintSources(); paintStage(); paintQueue();
+    };
+    // Arrow keys: step from the ACTIVE image (the one on the stage) to its neighbour in the same list —
+    // a shown result walks the finished results in queue order (group cards expanded), a source walks
+    // the left strip (product images, then uploads; in a set: the products). ←/↑ back, →/↓ forward.
+    st.step = d => {
+      if (st.selected != null) {
+        const order = [];
+        const groups = {};
+        st.runs.forEach(r => { const g = r.params && r.params.group; if (g) (groups[g] = groups[g] || []).push(r); });
+        const seen = new Set();
+        st.runs.forEach(r => {
+          const g = r.params && r.params.group;
+          if (!g || groups[g].length < 2) { order.push(r); return; }
+          if (seen.has(g)) return;
+          seen.add(g);
+          groups[g].slice().sort((a, b) => a.run_id - b.run_id).forEach(x => order.push(x));
+        });
+        const ids = order.filter(r => r.status === 'done').map(r => r.run_id);
+        const k = ids.indexOf(st.selected);
+        if (k < 0 || !ids[k + d]) return;
+        st.selected = ids[k + d]; st.box = null; st.peek = null;
+        paintStage(); paintQueue();
+        const el = queue.querySelector('.lab-gthumb.sel, .lab-tile.sel');
+        if (el) el.scrollIntoView({ block: 'nearest' });
+        return;
+      }
+      if (set) {
+        const k = set.findIndex(x => x.id === st.productId);
+        if (set[k + d]) switchTo(set[k + d]);
+        return;
+      }
+      const list = st.images.map((_, i) => ({ i })).concat(st.uploads);
+      const cur = st.multi.length ? 'p' + st.multi[0] : srcKey();
+      const k = list.findIndex(s => (s.sha ? 'u' + s.sha : 'p' + s.i) === cur);
+      if (k < 0 || !list[k + d]) return;
+      st.multi = []; st.source = list[k + d]; st.box = null; st.peek = null;
+      paintSources(); paintStage();
+      const el = strip.querySelector('.lab-src.sel');
+      if (el) el.scrollIntoView({ block: 'nearest' });
+    };
+    // ⌘/Strg+A: every product image → one multi-image run (product mode only, not in a set)
+    st.selectAll = () => {
+      if (set || st.images.length < 2) return;
+      st.multi = st.images.map((_, i) => i);
+      st.selected = null; st.box = null; st.peek = null;
+      paintSources(); paintStage(); paintQueue();
+    };
+
+    // ── mount ──
+    st.el = h('div', { class: 'lab-overlay' }, head, h('div', { class: 'lab-body' }, left, main, queue));
+    document.body.appendChild(st.el);
+    if (reuse) history.replaceState({ zwlab: 1 }, '', '#lab=' + nr); else history.pushState({ zwlab: 1 }, '', '#lab=' + nr);
+    document.addEventListener('keydown', escKey);
+    setMode(st.tool);
+    paintSwatch();
+    paintSources();
+    paintStage();
+    paintQueue();
+    tick();
+    st.timer = setInterval(tick, 2000);
+  }
+
+  // ── entry points ──────────────────────────────────────────────────────────────────────────────
+  zw.registerModule({
+    id: 'lab',
+    actions: {
+      // ctx.ids[0] is the product ROW id (not the AD number) — resolve the row, then open.
+      lab: c => {
+        const id = c && c.ids && c.ids[0];
+        if (id == null) return;
+        openByRow(id, c.image);
+      },
+      // selection action: ctx.ids = the selected product row ids (getter, read at click time)
+      'lab-set': c => {
+        const ids = (c && c.ids) || [];
+        if (!ids.length) return;
+        if (ids.length === 1) openByRow(ids[0]); else openSet(ids);
+      },
+    },
+  });
+
+  // Deep link #lab=<artikel_no>: boot() rewrites the hash, so the wait loop below only checks
+  // that the core is up; opening re-sets #lab=<nr> itself (close restores the previous hash).
+  if (LAB_HASH) {
+    const nr = Number(LAB_HASH[1]);
+    let waited = 0;
+    const t = setInterval(() => {
+      waited += 200;
+      let ready = false;
+      try { ready = typeof M !== 'undefined' && M && !!M.csrf && typeof api === 'function' && typeof h === 'function'; } catch (e) { /* TDZ until app.js ran */ }
+      if (!ready) { if (waited >= 10000) { clearInterval(t); toast('Image Lab: Der Kern startet zu langsam — Seite neu laden.', 'warn'); } return; }
+      clearInterval(t);
+      api('/api/m/lab/product/' + nr)
+        .then(p => api('/api/rows/products/' + p.id))
+        .then(openLab)
+        .catch(e => fail(new Error('AD-' + nr + ': ' + (e && e.message || e))));
+    }, 200);
+  }
+}());
