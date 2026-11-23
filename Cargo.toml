@@ -4,7 +4,7 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
-version = "0.1.22"
+version = "0.1.24"
 
 # Shared modules for the tower apps (zwerk, TriebWerk). Each crate depends on the kernel by the SAME tag the
 # apps use (today v0.7.2 — re-check `grep tower-core ~/projects/{zwerk,triebwerk}/Cargo.toml` before bumping),
@@ -15,7 +15,13 @@ axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 hex = "0.4"
+# image decode/encode for the Lab engine (crop, paste-back, JPEG export) — no external codecs.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 regex = "1"
+# a random 64-bit seed when a run does not pin one.
+rand = "0.8"
+# loopback HTTP to ComfyUI (:8188) and Strata (:8080) from the worker.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
 rusqlite = { version = "0.37", features = ["bundled", "serde_json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -25,6 +31,10 @@ tracing = "0.1"
 # blocking HTTPS (rustls) for the Resend transport — one POST per mail, never retried.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 tower-core = { git = "file:///home/julian/projects/tower-core", tag = "v0.8.5" }
+# file store helper (kernel crate): the module's own pictures live in <data>/lab/runs/... via Store.
+tower-files = { git = "file:///home/julian/projects/tower-core", tag = "v0.8.5" }
+# queue daemon client only (tower-queued admission) — no daemon/axum/sqlite parts.
+tower-queue = { git = "file:///home/julian/projects/tower-core", tag = "v0.8.5", default-features = false, features = ["async"] }
 
 [profile.release]
 opt-level = 3

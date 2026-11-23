@@ -1,0 +1,34 @@
+[package]
+name = "mod-lab"
+edition.workspace = true
+version.workspace = true
+description = "Shared tower module: Image Lab engine (ComfyUI graph tools + local-process tools) — one crate, one instance per app (ADR 0026)"
+
+[features]
+# `web` (default, via the app's server) pulls the axum routes. The app's MCP binary links this crate for
+# its MCP tools; feature unification still pulls axum in there (accepted cost, as for the app modules).
+default = ["web"]
+web = ["dep:axum", "tower-core/web"]
+
+[dependencies]
+anyhow.workspace = true
+axum = { workspace = true, optional = true }
+# age of a finished run (the 7-day "noch da" window on the tiles).
+chrono.workspace = true
+# image decode/encode for the run pipeline (crop, paste-back, JPEG export) and the instant local mirror.
+image.workspace = true
+# random seed when a run does not pin one.
+rand.workspace = true
+# loopback HTTP to ComfyUI (:8188) and Strata (:8080) from the worker.
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+# module contract (ADR 0006 / 0016 / 0022 / 0026): the kernel + helper crates only — never an app crate,
+# never another module crate.
+tower-core.workspace = true
+tower-files.workspace = true
+# kernel queue client (ADR 0016 §5): admission at tower-queued when the app's queue env var is on.
+tower-queue.workspace = true
