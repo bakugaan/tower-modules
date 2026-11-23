@@ -89,6 +89,9 @@
 .lab-src-none { height: 76px; display: flex; align-items: center; justify-content: center; font-size: var(--fs-2xs);
   color: var(--faint); background: var(--well); }
 .lab-src img { width: 100%; height: 76px; object-fit: cover; display: block; background: var(--well); }
+/* an uploaded 3D model has no thumbnail: a 3D chip + its size, never a broken <img> */
+.lab-src.model { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; height: 76px; background: var(--well); }
+.lab-src-3d { font: 600 var(--fs-lg) var(--font-mono); color: var(--accent-ink); }
 .lab-drop { border: 1px dashed var(--line-strong); border-radius: var(--radius); padding: 10px; text-align: center;
   color: var(--muted); cursor: pointer; font-size: var(--fs-sm); }
 .lab-drop.over { border-color: var(--accent); color: var(--accent-ink); background: var(--accent-wash); }
@@ -316,7 +319,8 @@
     // ── left: sources ──
     const strip = h('div', { class: 'lab-strip' });
     const fileIn = h('input', { class: 'lab-filein', type: 'file', accept: 'image/*,.glb,.gltf,.obj,model/gltf-binary' });
-    const drop = h('div', { class: 'lab-drop', tabindex: 0 }, 'Eigenes Bild hierher ziehen oder klicken');
+    const DROP_HINT = 'Eigenes Bild oder 3D-Modell (.glb/.gltf/.obj) hierher ziehen oder klicken';
+    const drop = h('div', { class: 'lab-drop', tabindex: 0 }, DROP_HINT);
     fileIn.onchange = () => { const f = fileIn.files && fileIn.files[0]; if (f) upload(f); fileIn.value = ''; };
     drop.onclick = () => fileIn.click();
     ['dragenter', 'dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
@@ -327,16 +331,57 @@
       if (f) upload(f);
     });
 
+    // the kernel caps every request body at 40 MB; /upload raises it to this (mod-lab MAX_UPLOAD)
+    const MAX_UPLOAD = 512 * 1024 * 1024;
+    const mb = n => (n >= 104857600 ? Math.round(n / 1048576) : (n / 1048576).toFixed(1)) + ' MB';
+    const isModel = f => /\.(glb|gltf|obj|fbx|stl)$/i.test(f.name || '') || /(model|gltf)/.test(f.type || '');
+    let uploading = false;
+
     async function upload(f) {
-      const fd = new FormData();
-      fd.append('image', f, f.name);
+      if (uploading) { warn('Es lädt noch eine Datei.'); return; }
+      if (!f.size) { warn('Die Datei ist leer (0 Bytes).'); return; }
+      if (f.size > MAX_UPLOAD) { warn('Zu groß: ' + f.name + ' hat ' + mb(f.size) + ' — erlaubt sind höchstens ' + mb(MAX_UPLOAD) + ' je Datei.'); return; }
+      const model = isModel(f);
+      uploading = true;
+      const paintPct = t => { const p = Math.round(t * 100); drop.textContent = 'Wird hochgeladen … ' + p + ' %'; say(f.name + ' (' + mb(f.size) + ') — ' + p + ' %'); };
+      drop.textContent = 'Wird hochgeladen … 0 %';
+      say((model ? 'Modell ' : 'Bild ') + f.name + ' (' + mb(f.size) + ') wird hochgeladen …', '');
       try {
-        const d = await api('/api/m/lab/upload', { body: fd });
-        st.uploads.push({ sha: d.sha, ext: d.ext });
+        const d = await uploadXHR(f, paintPct);
+        st.uploads.push({ sha: d.sha, ext: d.ext, name: f.name, size: f.size, model });
         st.source = { sha: d.sha, ext: d.ext };
         st.selected = null;
         paintSources(); paintStage();
-      } catch (e) { fail(e); }
+        say(f.name + ' hochgeladen (' + mb(f.size) + ')' + (model ? ' — unten „Faktorisieren" starten.' : ''), 'ok');
+        toast((model ? 'Modell ' : 'Bild ') + f.name + ' hochgeladen (' + mb(f.size) + ')');
+      } catch (e) {
+        const why = 'Hochladen fehlgeschlagen: ' + ((e && e.message) || e);
+        say(why, 'err');
+        toast(why, 'err');
+      } finally { uploading = false; drop.textContent = DROP_HINT; }
+    }
+
+    // XHR, not the shared api(): only XHR reports upload progress, and a 150 MB model that runs for a
+    // minute without a moving number looks like a frozen cockpit — the reason this went unnoticed.
+    function uploadXHR(f, onProgress) {
+      return new Promise((resolve, reject) => {
+        const fd = new FormData();
+        fd.append('image', f, f.name);
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/m/lab/upload');
+        xhr.setRequestHeader('x-csrf', (M && M.csrf) || '');
+        xhr.upload.onprogress = ev => { if (ev.lengthComputable) onProgress(ev.loaded / ev.total); };
+        xhr.onload = () => {
+          if (xhr.status === 401) { location.href = '/login'; reject(new Error('nicht angemeldet')); return; }
+          let j = {};
+          try { j = JSON.parse(xhr.responseText); } catch (err) { /* a plain-text error page */ }
+          if (xhr.status >= 400) { reject(new Error(j.error || xhr.statusText || ('HTTP ' + xhr.status))); return; }
+          resolve(j);
+        };
+        xhr.onerror = () => reject(new Error('Netzwerkfehler — Server nicht erreichbar'));
+        xhr.onabort = () => reject(new Error('abgebrochen'));
+        xhr.send(fd);
+      });
     }
 
     const srcKey = () => st.source.sha ? 'u' + st.source.sha : 'p' + st.source.i;
@@ -376,8 +421,10 @@
       });
       if (st.multi.length > 1) strip.appendChild(h('div', { class: 'lab-multi' }, st.multi.length + ' Bilder gewählt — Starten rechnet jedes einzeln, rechts als eine Karte. Klick ohne ' + (KEYS ? KEYS.MOD : '⌘/Strg') + ' = wieder ein Bild.'));
       st.uploads.forEach(u => {
-        const cell = h('div', { class: 'lab-src' + (srcKey() === 'u' + u.sha ? ' sel' : ''), title: 'Eigenes Bild ' + u.sha.slice(0, 8) },
-          h('img', { src: '/f/' + u.sha + '.' + u.ext + '?w=160', alt: '' }));
+        const label = (u.name || u.sha.slice(0, 8)) + (u.size ? ' · ' + mb(u.size) : '');
+        const cell = h('div', { class: 'lab-src' + (srcKey() === 'u' + u.sha ? ' sel' : '') + (u.model ? ' model' : ''), title: (u.model ? '3D-Modell: ' : 'Eigenes Bild: ') + label },
+          u.model ? h('div', { class: 'lab-src-3d' }, '3D') : h('img', { src: '/f/' + u.sha + '.' + u.ext + '?w=160', alt: '' }),
+          u.model ? h('div', { class: 'lab-src-nr' }, u.size ? mb(u.size) : 'Modell') : null);
         cell.onclick = () => { st.multi = []; st.source = u; st.selected = null; paintSources(); paintStage(); };
         strip.appendChild(cell);
       });
@@ -486,7 +533,7 @@
     const postIn = h('select', { class: 'lab-in' },
       h('option', { value: 'off' }, 'Keine'), h('option', { value: 'palette' }, 'Palette'));
     const factorizeField = h('div', { class: 'lab-field' },
-      h('p', { class: 'lab-hint' }, 'Faktorisiert ein hochgeladenes 3D-Modell (.glb) mit Blender zu Sprites — lokal, ohne ComfyUI. Oben das Modell hochladen.'),
+      h('p', { class: 'lab-hint' }, 'Faktorisiert ein hochgeladenes 3D-Modell (.glb/.gltf/.obj) mit Blender zu Sprites — lokal, ohne ComfyUI. Oben das Modell hochladen (bis 512 MB); ein großes Modell lädt ein paar Sekunden, der Fortschritt steht am Ablagefeld.'),
       h('label', {}, 'Ansichten'), dirIn,
       h('label', {}, 'Kachelgröße (Pixel)'), pxIn,
       h('label', {}, 'Nachbearbeitung'), postIn);
@@ -899,7 +946,9 @@
         body.extra = extraIn.value.trim();
       }
       if (st.tool === 'factorize') {
-        if (!st.source.sha) { warn('Erst ein 3D-Modell (.glb) oben hochladen.'); return; }
+        if (!st.source.sha) { warn('Erst ein 3D-Modell (.glb/.gltf/.obj) oben hochladen.'); return; }
+        const up = st.uploads.find(u => u.sha === st.source.sha);
+        if (up && !up.model) { warn('Das ist kein 3D-Modell (' + (up.name || 'Bild') + ') — bitte eine .glb/.gltf/.obj-Datei hochladen.'); return; }
         body.directions = parseInt(dirIn.value, 10) === 8 ? 8 : 1;
         const px = parseInt(pxIn.value, 10);
         body.target_px = (px >= 16 && px <= 1024) ? px : 256;

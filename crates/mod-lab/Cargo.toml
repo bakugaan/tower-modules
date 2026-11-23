@@ -32,3 +32,7 @@ tower-core.workspace = true
 tower-files.workspace = true
 # kernel queue client (ADR 0016 §5): admission at tower-queued when the app's queue env var is on.
 tower-queue.workspace = true
+
+[dev-dependencies]
+# the HTTP route tests drive the module router in-process (`oneshot`) — same dep as mod-mail's tests.
+tower = { version = "0.5", features = ["util"] }

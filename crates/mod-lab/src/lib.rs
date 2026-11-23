@@ -242,7 +242,7 @@ mod instance_tests {
 
 #[cfg(feature = "web")]
 mod web {
-    use axum::extract::{Multipart, Path, Query as Q, State};
+    use axum::extract::{DefaultBodyLimit, Multipart, Path, Query as Q, State};
     use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
     use axum::http::StatusCode;
     use axum::response::Response;
@@ -263,6 +263,19 @@ mod web {
 
     type S = State<Arc<Host>>;
     type R<T> = Result<T, ApiError>;
+
+    /// Ceiling for one uploaded file on `/upload`. The kernel caps **every** request body at 40 MB
+    /// (`tower-web`: `DefaultBodyLimit::max(40 * 1024 * 1024)`), and an over-limit body does not answer
+    /// 413 — the multipart parser fails mid-body and the cockpit only sees "error parsing multipart".
+    /// A model from an AI generator (Meshy & co.) is easily 150 MB, so `/upload` raises the cap for
+    /// itself alone; see [`upload_routes`].
+    pub const MAX_UPLOAD: usize = 512 * 1024 * 1024;
+
+    /// The upload error, with the cap spelled out: the multipart parser cannot tell a size overrun from a
+    /// broken form, so without this the message is only "error parsing multipart/form-data request".
+    fn upload_err(e: impl std::fmt::Display) -> ApiError {
+        ApiError(StatusCode::PAYLOAD_TOO_LARGE, format!("upload: {e} (max {} MB je Datei)", MAX_UPLOAD >> 20))
+    }
 
     fn off() -> ApiError {
         ApiError(StatusCode::SERVICE_UNAVAILABLE, "Image Lab ist aus".into())
@@ -300,13 +313,20 @@ mod web {
             .route("/runs/{id}/new-product", post(new_product_run))
             .route("/apply-many", post(apply_many))
             .route("/view/{id}", get(view))
-            .route("/upload", post(upload))
             .route("/product/{artikel_no}", get(product_ref))
             .route("/transform", post(transform))
             .route("/info", get(info))
             .route("/surface", get(surface))
+            .merge(upload_routes())
             .layer(Extension(inst))
             .with_state(host)
+    }
+
+    /// `/upload` with its own request-body limit (see [`MAX_UPLOAD`]). The layer sits *inside* the module
+    /// router, so it runs after the kernel's 40 MB one and replaces its value for this route only — a
+    /// layer set further out cannot raise the cap again.
+    fn upload_routes() -> Router<Arc<Host>> {
+        Router::new().route("/upload", post(upload)).layer(DefaultBodyLimit::max(MAX_UPLOAD))
     }
 
     // ── POST /transform — instant local edit (mirror); works while the engine is off ────────────────
@@ -609,9 +629,9 @@ mod web {
 
     async fn upload(State(h): S, mut mp: Multipart) -> R<Json<Value>> {
         let mut stored: Option<Value> = None;
-        while let Some(field) = mp.next_field().await.map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("upload: {e}")))? {
+        while let Some(field) = mp.next_field().await.map_err(upload_err)? {
             let fname = field.file_name().map(String::from);
-            let bytes = field.bytes().await.map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("upload: {e}")))?;
+            let bytes = field.bytes().await.map_err(upload_err)?;
             if bytes.is_empty() {
                 continue;
             }
@@ -716,6 +736,80 @@ mod web {
             h.emit("products", &[pid], ACTOR, Some(batch));
         }
         Ok(Json(v))
+    }
+
+    /// The 3D-model upload over HTTP: the cockpit posts a model of 100–200 MB and the kernel caps every
+    /// request body at 40 MB, which the multipart parser reports as *"error parsing multipart"* — the
+    /// failure Philip hit on a 161 MB Meshy GLB. Both sides are pinned here: the bare route under the
+    /// kernel's limit fails, the same body through the module router lands in the store.
+    #[cfg(test)]
+    mod upload_tests {
+        use super::*;
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        const MB: usize = 1024 * 1024;
+
+        /// A multipart body with one `image` field holding `n` bytes (the shape the cockpit sends).
+        fn multipart_model(n: usize) -> (String, Vec<u8>) {
+            let b = "----labtestboundary";
+            let mut v = Vec::with_capacity(n + 512);
+            v.extend_from_slice(
+                format!("--{b}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"model.glb\"\r\nContent-Type: model/gltf-binary\r\n\r\n").as_bytes(),
+            );
+            v.extend_from_slice(b"glTF\x02\x00\x00\x00"); // a real GLB header, then filler
+            v.extend(std::iter::repeat(0x47u8).take(n));
+            v.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+            (b.to_string(), v)
+        }
+
+        async fn send(r: &Router, boundary: &str, body: Vec<u8>) -> (StatusCode, Value) {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/upload")
+                .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                .body(Body::from(body))
+                .expect("request");
+            let res = r.clone().oneshot(req).await.expect("router");
+            let st = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.expect("body");
+            (st, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        }
+
+        fn host(dir: &std::path::Path) -> Arc<Host> {
+            crate::test_init();
+            let db = tower_core::Db::open(&dir.join("t.db")).expect("db");
+            Arc::new(Host { db: Arc::new(db), data: dir.to_path_buf(), events: tokio::sync::broadcast::channel(8).0 })
+        }
+
+        #[tokio::test]
+        async fn a_model_over_the_kernel_body_limit_uploads() {
+            let dir = std::env::temp_dir().join(format!("mod-lab-upload-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let host = host(&dir);
+            let inst = Arc::new(LabInstance { app: "triebwerk", env_prefix: "TW", row_entity: None });
+            let (boundary, body) = multipart_model(48 * MB); // over the kernel's 40 MB, under MAX_UPLOAD
+
+            // what used to happen: the handler sees the kernel's 40 MB limit and fails mid-body
+            let bare = Router::new()
+                .route("/upload", post(upload))
+                .layer(DefaultBodyLimit::max(40 * MB))
+                .with_state(host.clone());
+            let (st, v) = send(&bare, &boundary, body.clone()).await;
+            assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "the 40 MB cap must still bite here: {v}");
+            assert!(v["error"].as_str().unwrap_or_default().contains("max 512 MB"), "the cap must be named: {v}");
+
+            // and now: the module's own router raises it for /upload alone
+            let app = Router::new().merge(routes(host, inst)).layer(DefaultBodyLimit::max(40 * MB));
+            let (st, v) = send(&app, &boundary, body).await;
+            assert_eq!(st, StatusCode::OK, "a 48 MB model must upload: {v}");
+            let sha = v["sha"].as_str().unwrap_or_default();
+            assert_eq!(sha.len(), 64, "a stored sha comes back: {v}");
+            assert!(dir.join("files").join(&sha[..2]).join(format!("{sha}.bin")).exists(), "the bytes are on disk");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 
