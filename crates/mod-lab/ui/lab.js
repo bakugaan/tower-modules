@@ -44,6 +44,7 @@
     { id: 'freisteller', label_key: 'lab.tool.freisteller' },
     { id: 'bearbeiten', label_key: 'lab.tool.bearbeiten' },
     { id: 'umfaerben', label_key: 'lab.tool.umfaerben' },
+    { id: 'factorize', label_key: 'lab.tool.factorize' },
   ];
   let LAB_TOOLS = LAB_TOOLS_FALLBACK;
   let MODE_LABEL = {};                        // tool id → label, refilled by useTools below
@@ -314,7 +315,7 @@
 
     // ── left: sources ──
     const strip = h('div', { class: 'lab-strip' });
-    const fileIn = h('input', { class: 'lab-filein', type: 'file', accept: 'image/*' });
+    const fileIn = h('input', { class: 'lab-filein', type: 'file', accept: 'image/*,.glb,.gltf,.obj,model/gltf-binary' });
     const drop = h('div', { class: 'lab-drop', tabindex: 0 }, 'Eigenes Bild hierher ziehen oder klicken');
     fileIn.onchange = () => { const f = fileIn.files && fileIn.files[0]; if (f) upload(f); fileIn.value = ''; };
     drop.onclick = () => fileIn.click();
@@ -478,6 +479,18 @@
 
     const colorHint = h('p', { class: 'lab-hint' }, 'Mit Hex: Klein markiert die Fläche, die Farbe wird exakt auf die Originalpixel gerechnet. Nur Farbname: Klein färbt direkt um (Farbton ungefähr). Tipp: im Bild einen Bereich aufziehen — mit Hex bleibt alles außerhalb garantiert unverändert.');
 
+    // factorize: a headless Blender run (no ComfyUI) — the uploaded 3D model is the source, not a product
+    const dirIn = h('select', { class: 'lab-in' },
+      h('option', { value: '1' }, '1 Ansicht'), h('option', { value: '8' }, '8 Ansichten (rundum)'));
+    const pxIn = h('input', { class: 'lab-in', type: 'number', min: 16, max: 1024, value: 256 });
+    const postIn = h('select', { class: 'lab-in' },
+      h('option', { value: 'off' }, 'Keine'), h('option', { value: 'palette' }, 'Palette'));
+    const factorizeField = h('div', { class: 'lab-field' },
+      h('p', { class: 'lab-hint' }, 'Faktorisiert ein hochgeladenes 3D-Modell (.glb) mit Blender zu Sprites — lokal, ohne ComfyUI. Oben das Modell hochladen.'),
+      h('label', {}, 'Ansichten'), dirIn,
+      h('label', {}, 'Kachelgröße (Pixel)'), pxIn,
+      h('label', {}, 'Nachbearbeitung'), postIn);
+
     const stepsIn = h('input', { class: 'lab-in', type: 'number', min: 1, max: 60, value: 16 });
     const seedIn = h('input', { class: 'lab-in', type: 'number', placeholder: 'zufällig' });
     const adv = h('details', { class: 'lab-adv' },
@@ -502,7 +515,7 @@
 
     // one field block per tool id in the registry; a tool the registry gains without a block here gets
     // the plain edit field, so a new entry can never crash the cockpit.
-    const fields = { freisteller: h('div', { class: 'lab-field' }, hintNobg), bearbeiten: editField, umfaerben: h('div', { class: 'lab-field' }, colorField, colorHint) };
+    const fields = { freisteller: h('div', { class: 'lab-field' }, hintNobg), bearbeiten: editField, umfaerben: h('div', { class: 'lab-field' }, colorField, colorHint), factorize: factorizeField };
     const fieldBox = h('div', {}, fields[st.tool] || editField);
     function setMode(m) {
       if (!MODE_LABEL[m]) m = (LAB_TOOLS[0] || {}).id;   // an unknown/legacy id was never in the registry
@@ -884,6 +897,13 @@
         body.value = valueIn.value.trim();
         body.hex = hexIn.value.trim();
         body.extra = extraIn.value.trim();
+      }
+      if (st.tool === 'factorize') {
+        if (!st.source.sha) { warn('Erst ein 3D-Modell (.glb) oben hochladen.'); return; }
+        body.directions = parseInt(dirIn.value, 10) === 8 ? 8 : 1;
+        const px = parseInt(pxIn.value, 10);
+        body.target_px = (px >= 16 && px <= 1024) ? px : 256;
+        body.post = postIn.value === 'palette' ? 'palette' : 'off';
       }
       if (!fix && st.tool !== 'freisteller' && st.box && st.boxKey === srcKey()) body.bbox = st.box;
       const steps = parseInt(stepsIn.value, 10);

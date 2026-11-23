@@ -34,6 +34,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration { name: "002_lab_runs_deleted", sql: include_str!("../migrations/002_lab_runs_deleted.sql") },
     Migration { name: "003_lab_tools", sql: include_str!("../migrations/003_lab_tools.sql") },
     Migration { name: "004_lab_subject", sql: include_str!("../migrations/004_lab_subject.sql") },
+    Migration { name: "005_lab_outputs", sql: include_str!("../migrations/005_lab_outputs.sql") },
 ];
 
 /// The one button: it opens the module's cockpit (UI handler key = action id `lab`). The cockpit UI and
@@ -464,6 +465,12 @@ mod web {
         no_wheels: bool,
         #[serde(default)]
         mirror_clean: bool,
+        /// Process tool `factorize`: 1 or 8 directional sprites.
+        directions: Option<i64>,
+        /// Process tool `factorize`: sprite size in pixels (16..=1024).
+        target_px: Option<i64>,
+        /// Process tool `factorize`: `off` | `palette`.
+        post: Option<String>,
     }
 
     async fn create_run(State(h): S, Extension(u): Extension<User>, Extension(inst): Extension<Arc<LabInstance>>, Json(b): Json<RunIn>) -> R<Json<Value>> {
@@ -487,6 +494,11 @@ mod web {
             group: None,
             no_wheels: b.no_wheels,
             mirror_clean: b.mirror_clean,
+            directions: b.directions,
+            target_px: b.target_px,
+            post: b.post,
+            // the app this HTTP request arrived at (ADR 0026): enforced against the registry
+            app: Some(inst.app.to_string()),
         };
         let db = h.db.clone();
         let actor = u.name.clone();
@@ -783,8 +795,18 @@ mod golden_tests {
         }
         assert!(tools::resolve("flip").is_none(), "flip is a local mirror, not a registered tool");
         assert!(tools::get("nobg").is_none(), "get() is exact-id only; aliases live in resolve()");
-        assert_eq!(tools::for_app("zwerk").len(), tools::TOOLS.len());
+        // factorize is the one Process tool (headless Blender); the rest are Graph (ComfyUI).
+        let fz = tools::get("factorize").expect("factorize must be registered");
+        assert_eq!(fz.backend, tools::LabBackend::Process);
+        assert_eq!(fz.params, &["model", "directions", "seed", "target_px", "post"]);
+        assert_eq!(fz.apps, &["triebwerk"]);
+        assert_eq!(
+            tools::TOOLS.iter().filter(|t| t.backend == tools::LabBackend::Process).count(),
+            1,
+            "factorize is the only Process tool"
+        );
+        assert_eq!(tools::for_app("zwerk").len(), tools::TOOLS.len() - 1, "every tool but factorize ships in zwerk");
         let tw: Vec<&str> = tools::for_app("triebwerk").iter().map(|t| t.id).collect();
-        assert_eq!(tw, vec!["freisteller"], "triebwerk opts in only to the cutout");
+        assert_eq!(tw, vec!["freisteller", "factorize"], "triebwerk opts into the cutout and the Blender factorize");
     }
 }

@@ -54,6 +54,15 @@ pub struct NewRun {
     pub no_wheels: bool,
     /// Freisteller: mirror glass reflects an empty white studio instead of the shoot. 0.8.16
     pub mirror_clean: bool,
+    /// Process tool `factorize`: 1 or 8 directional sprites (default 1).
+    pub directions: Option<i64>,
+    /// Process tool `factorize`: sprite size in pixels, 16..=1024 (default 256).
+    pub target_px: Option<i64>,
+    /// Process tool `factorize`: post-processing, `"off"` (default) or `"palette"`.
+    pub post: Option<String>,
+    /// The app this request came in for (`zwerk` / `triebwerk`): enforces that the tool is offered
+    /// there ([`crate::tools::for_app`]). `None` (tests, old callers) skips the check.
+    pub app: Option<String>,
 }
 
 /// A fresh group key for a multi-image run.
@@ -93,7 +102,7 @@ pub fn enqueue_many(db: &Db, req: &NewRun, images: &[i64], actor: &str) -> Resul
 }
 
 const RUN_COLS: &str = "run_id, artikel_no, product_id, tool, params_json, source_sha, comfy_prompt_id, status, phase, \
-    error, output_path, actor, attempts, created_at, started_at, finished_at, subject_entity, subject_id";
+    error, output_path, actor, attempts, created_at, started_at, finished_at, subject_entity, subject_id, outputs_json";
 
 fn run_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     let params_raw: String = r.get(4)?;
@@ -118,6 +127,9 @@ fn run_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         // an app-neutral 'upload' + 0 for a run with no product at all.
         "subject_entity": r.get::<_, String>(16)?,
         "subject_id": r.get::<_, Option<i64>>(17)?,
+        // Process runs (e.g. `factorize`) list their produced files here ({frames, sheet}); NULL for a
+        // single-picture Graph run. `output_path` stays the primary result (the /view/{id} picture).
+        "outputs": r.get::<_, Option<String>>(18)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
     }))
 }
 
@@ -279,6 +291,12 @@ fn abs(p: &Path) -> String {
 pub fn enqueue(db: &Db, req: &NewRun, actor: &str) -> Result<(i64, i64)> {
     let tool = crate::tools::resolve(&req.tool)
         .ok_or_else(|| anyhow!("unbekannter Modus '{}' (erlaubt: {})", req.tool, crate::tools::ids().join(", ")))?;
+    // ADR 0026: a tool may only run where an app actually offers it (today nothing checked this).
+    if let Some(app) = req.app.as_deref() {
+        if !tool.apps.contains(&app) {
+            bail!("Werkzeug '{}' ist für '{}' nicht freigeschaltet (erlaubt: {})", tool.id, app, tool.apps.join(", "));
+        }
+    }
     for (k, v) in [("target", &req.target), ("value", &req.value), ("extra", &req.extra)] {
         if let Some(s) = v {
             if too_long(s, MAX_TEXT) {
@@ -354,7 +372,9 @@ pub fn enqueue(db: &Db, req: &NewRun, actor: &str) -> Result<(i64, i64)> {
     };
 
     let mut params = Map::new();
-    let prompt: String = match tool.id {
+    // A Graph tool bakes a Klein prompt here; a Process tool (local, no ComfyUI) has none.
+    let prompt: String = if tool.backend == crate::tools::LabBackend::Graph {
+        match tool.id {
         // Nachbessern a Freisteller: same instruction, the box names the spot, the note says what is wrong
         "freisteller" if req.from_run.is_some() && bbox.is_some() => crate::graph::nobg_fix_prompt(req.prompt.as_deref().unwrap_or(""), bbox.as_ref()),
         "freisteller" => crate::graph::bg_prompt(req.no_wheels, req.mirror_clean),
@@ -383,6 +403,9 @@ pub fn enqueue(db: &Db, req: &NewRun, actor: &str) -> Result<(i64, i64)> {
                 crate::graph::color_prompt_direct(&target, &y, req.extra.as_deref().unwrap_or(""), bbox.as_ref())
             }
         }
+        }
+    } else {
+        String::new()
     };
     if too_long(&prompt, MAX_PROMPT) {
         bail!("prompt ist zu lang (max {MAX_PROMPT} Zeichen)");
@@ -407,6 +430,30 @@ pub fn enqueue(db: &Db, req: &NewRun, actor: &str) -> Result<(i64, i64)> {
     params.insert("group".into(), req.group.clone().map(|g| json!(g)).unwrap_or(Value::Null));
     // the human's own words (edit request / Nachbessern note), shown on the queue tile; `prompt` is the full text
     params.insert("user_prompt".into(), req.prompt.clone().filter(|s| !s.trim().is_empty()).map(|s| json!(s.trim())).unwrap_or(Value::Null));
+
+    // A Process tool is a local CPU job: validate its own params (no Klein prompt) and record them.
+    if tool.backend == crate::tools::LabBackend::Process {
+        if req.upload_sha.is_none() {
+            bail!("Werkzeug '{}' braucht eine hochgeladene Modelldatei (upload_sha)", tool.id);
+        }
+        let directions = req.directions.unwrap_or(1);
+        if directions != 1 && directions != 8 {
+            bail!("directions muss 1 oder 8 sein, nicht {directions}");
+        }
+        let target_px = req.target_px.unwrap_or(256);
+        if !(16..=1024).contains(&target_px) {
+            bail!("target_px muss zwischen 16 und 1024 liegen, nicht {target_px}");
+        }
+        let post = req.post.clone().unwrap_or_else(|| "off".into());
+        if post != "off" && post != "palette" {
+            bail!("post muss 'off' oder 'palette' sein, nicht '{post}'");
+        }
+        params.insert("directions".into(), json!(directions));
+        params.insert("target_px".into(), json!(target_px));
+        params.insert("post".into(), json!(post));
+        // `model` names the run's uploaded file (its store sha); the worker stages that blob for Blender.
+        params.insert("model".into(), json!(source_sha.clone()));
+    }
 
     let (run_id, queue_position) = db.write(|c| {
         c.execute(
@@ -881,6 +928,52 @@ mod subject_tests {
         let req = NewRun { artikel_no: 0, tool: "freisteller".into(), ..Default::default() };
         let err = enqueue(&db, &req, "tester").unwrap_err().to_string();
         assert!(err.contains("upload_sha"), "message names the missing upload: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Process tool (`factorize`) validates its OWN params (directions/target_px/post) instead of a
+    /// Klein prompt, needs an uploaded model, and is refused for an app that does not offer it.
+    #[test]
+    fn factorize_validates_its_params_and_the_app() {
+        let (db, dir, sha) = setup("factorize");
+        let base = NewRun {
+            artikel_no: 0,
+            tool: "factorize".into(),
+            upload_sha: Some(sha.clone()),
+            directions: Some(8),
+            target_px: Some(512),
+            post: Some("palette".into()),
+            app: Some("triebwerk".into()),
+            ..Default::default()
+        };
+        let (id, pos) = enqueue(&db, &base, "tester").unwrap();
+        assert_eq!(pos, 1, "factorize does not queue through tower-queue, but still reports position 1");
+        let run = get_run(&db, id).unwrap();
+        assert_eq!(run["status"], "pending");
+        assert_eq!(run["source_sha"], sha);
+        assert_eq!(run["params"]["directions"], 8);
+        assert_eq!(run["params"]["target_px"], 512);
+        assert_eq!(run["params"]["post"], "palette");
+        assert_eq!(run["params"]["model"], sha, "the model blob sha is recorded as the tool's param");
+
+        // omitted params fall back to the documented defaults
+        let (id2, _) = enqueue(&db, &NewRun { directions: None, target_px: None, post: None, ..base.clone() }, "tester").unwrap();
+        let r2 = get_run(&db, id2).unwrap();
+        assert_eq!(r2["params"]["directions"], 1);
+        assert_eq!(r2["params"]["target_px"], 256);
+        assert_eq!(r2["params"]["post"], "off");
+
+        // out-of-range / unknown values are refused
+        assert!(enqueue(&db, &NewRun { directions: Some(3), ..base.clone() }, "tester").is_err());
+        assert!(enqueue(&db, &NewRun { target_px: Some(8), ..base.clone() }, "tester").is_err());
+        assert!(enqueue(&db, &NewRun { target_px: Some(4096), ..base.clone() }, "tester").is_err());
+        assert!(enqueue(&db, &NewRun { post: Some("wave".into()), ..base.clone() }, "tester").is_err());
+        // a Process tool needs its uploaded model
+        assert!(enqueue(&db, &NewRun { upload_sha: None, ..base.clone() }, "tester").is_err());
+
+        // wrong app: factorize is offered only in triebwerk, not zwerk
+        let err = enqueue(&db, &NewRun { app: Some("zwerk".into()), ..base.clone() }, "tester").unwrap_err().to_string();
+        assert!(err.contains("nicht freigeschaltet"), "app check names the refusal: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

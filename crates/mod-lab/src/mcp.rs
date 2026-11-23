@@ -78,6 +78,10 @@ pub fn tools() -> Vec<McpTool> {
                     group: None,
                     no_wheels: a["no_wheels"].as_bool().unwrap_or(false),
                     mirror_clean: a["mirror_clean"].as_bool().unwrap_or(false),
+                    directions: a["directions"].as_i64(),
+                    target_px: a["target_px"].as_i64(),
+                    post: opt_str(a, "post"),
+                    app: None,
                 };
                 let (run_id, queue_position) = runs::enqueue(c.db, &req, c.actor)?;
                 Ok(json!({"run_id": run_id, "queue_position": queue_position,
