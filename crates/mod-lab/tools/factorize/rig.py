@@ -51,6 +51,13 @@ def fail(msg):
     sys.exit(1)
 
 
+def progress(stage):
+    """One heartbeat line on stdout: the worker turns it into the run's phase (worker.rs
+    `progress_phase`) and uses it to notice a stop. Must be flushed — stdout is a pipe, so it is
+    block-buffered and an unflushed line would only arrive at the end of the run."""
+    print("LABPROGRESS %s" % stage, flush=True)
+
+
 def parse_job_path():
     argv = sys.argv
     args = argv[argv.index("--") + 1:] if "--" in argv else []
@@ -309,13 +316,16 @@ def main():
     os.makedirs(out, exist_ok=True)
 
     clear_scene()
+    progress("import")
     imported = import_model(model)
+    progress("fit")
     rotator = build_rig(imported)
     configure_render(seed, samples)
 
     frame_names = []
     frame_paths = []
     for i in range(directions):
+        progress("render %d %d" % (i + 1, directions))
         angle = (2.0 * math.pi) * i / directions
         rotator.rotation_euler = (0.0, 0.0, angle)
         bpy.context.view_layer.update()

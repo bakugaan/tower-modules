@@ -898,25 +898,27 @@ pub fn blender_bin(env: LabEnv) -> String {
 /// existing `/view/{id}` still serves a picture; the full file list lands in `outputs_json`.
 async fn process_local(db: &Arc<Db>, data: &Path, engine: &Arc<dyn Engine>, cfg: &Config, row: RunRow) {
     let id = row.run_id;
-    mark_running(db, engine.as_ref(), id, "Blender rechnet").await;
+    // Process tools are TriebWerk-only so far → their phases are English (ADR 0018); the Graph
+    // phases above stay German for zwerk.
+    mark_running(db, engine.as_ref(), id, "preparing model").await;
 
     let params: Value = serde_json::from_str(&row.params_json).unwrap_or(Value::Null);
     let run_dir = data.join("lab").join("runs").join(id.to_string());
     if let Err(e) = std::fs::create_dir_all(&run_dir) {
-        fail(db, id, &format!("Lauf-Ordner: {e}"));
+        fail(db, id, &format!("run folder: {e}"));
         return;
     }
-    // stage the model blob under its stored name (`zwerk-<sha>.<ext>`) so Blender imports by suffix
-    let (name, bytes) = match read_source(db, data, &row.source_sha) {
-        Ok(v) => v,
+    // stage the model blob under its stored name (`zwerk-<sha>.<ext>`) so Blender imports by suffix;
+    // a hard link (same filesystem) instead of reading a 100+ MB model into memory, else a copy
+    let model_path = match stage_source(db, data, &row.source_sha, &run_dir) {
+        Ok(p) => p,
         Err(e) => {
-            fail(db, id, &clip400(&format!("Modell: {e:#}")));
+            fail(db, id, &clip400(&format!("model: {e:#}")));
             return;
         }
     };
-    let model_path = run_dir.join(&name);
-    if let Err(e) = std::fs::write(&model_path, &bytes) {
-        fail(db, id, &format!("Modell schreiben: {e}"));
+    if !is_model_ext(model_path.extension().and_then(|e| e.to_str()).unwrap_or("")) {
+        fail(db, id, "the selected source is not a 3D model (.glb .gltf .obj .stl .fbx) — upload a model and start again");
         return;
     }
 
@@ -943,17 +945,37 @@ async fn process_local(db: &Arc<Db>, data: &Path, engine: &Arc<dyn Engine>, cfg:
 
     let bin = blender_bin(cfg.env);
     tracing::info!("lab run {id}: factorize — Blender {bin}");
-    let (code, stdout, stderr) = match run_blender(&bin, &rig_path, &job_path, PROCESS_JOB_TIMEOUT).await {
+    set_phase(db, engine.as_ref(), id, "starting Blender").await;
+    // every `LABPROGRESS …` line of the rig becomes the run's phase (the cockpit polls it every 2 s);
+    // a run the user stopped (route marks it cancelled) kills Blender at the next stdout line
+    let pdb = db.clone();
+    let mut last_check = Instant::now();
+    let on_line = move |progress: Option<&str>| -> bool {
+        if let Some(p) = progress {
+            if let Some(phase) = progress_phase(p) {
+                let _ = pdb.write(|c| Ok(c.execute("UPDATE lab_runs SET phase = ? WHERE run_id = ? AND status = 'running'", rusqlite::params![phase, id])?));
+            }
+        }
+        if last_check.elapsed() >= Duration::from_secs(1) {
+            last_check = Instant::now();
+            return run_status(&pdb, id).as_deref() == Some("running");
+        }
+        true
+    };
+    let (code, stdout, stderr) = match run_blender(&bin, &rig_path, &job_path, PROCESS_JOB_TIMEOUT, on_line).await {
         Ok(t) => t,
         Err(e) => {
+            if run_status(db, id).as_deref() == Some("cancelled") {
+                tracing::info!("lab run {id}: stopped by the user — Blender killed");
+                return;
+            }
             fail(db, id, &clip400(&format!("Blender: {e:#}")));
             return;
         }
     };
     let parsed = parse_rig_output(&stdout);
     if code != 0 || parsed.is_none() {
-        let detail = if stderr.trim().is_empty() { stdout.clone() } else { stderr.clone() };
-        fail(db, id, &clip400(&format!("Blender (exit {code}): {}", detail.trim())));
+        fail(db, id, &clip400(&rig_failure(code, &stdout, &stderr)));
         return;
     }
     let outputs = parsed.unwrap();
@@ -963,18 +985,78 @@ async fn process_local(db: &Arc<Db>, data: &Path, engine: &Arc<dyn Engine>, cfg:
     let outputs_json = serde_json::to_string(&json!({"frames": outputs["frames"], "sheet": outputs["sheet"]})).unwrap_or_default();
     match db.write(|c| {
         Ok(c.execute(
-            "UPDATE lab_runs SET status = 'done', phase = 'fertig', error = NULL, output_path = ?, outputs_json = ?, finished_at = ? WHERE run_id = ? AND status = 'running'",
+            "UPDATE lab_runs SET status = 'done', phase = 'done', error = NULL, output_path = ?, outputs_json = ?, finished_at = ? WHERE run_id = ? AND status = 'running'",
             rusqlite::params![path, outputs_json, now(), id],
         )?)
     }) {
-        Ok(_) => tracing::info!("lab run {id}: fertig → {path}"),
+        Ok(_) => tracing::info!("lab run {id}: done → {path}"),
         Err(e) => tracing::warn!("lab worker {id}: done: {e:#}"),
     }
 }
 
-/// Spawn `<blender> --background --factory-startup --python <rig> -- --job <job>`, collect its output
-/// and kill it after `timeout` (the timeout drops the `wait` future; `kill_on_drop` then stops Blender).
-async fn run_blender(bin: &str, rig: &Path, job: &Path, timeout: Duration) -> anyhow::Result<(i32, String, String)> {
+/// The model formats the factorize rig imports (`tools/factorize/rig.py::import_model`).
+pub const MODEL_EXTS: &[&str] = &["glb", "gltf", "obj", "stl", "fbx"];
+
+pub fn is_model_ext(ext: &str) -> bool {
+    MODEL_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+}
+
+/// Put the stored source file into the run folder as `zwerk-<sha>.<ext>`: hard link when the store and
+/// the run folder share a filesystem (always, both live under `<data>`), else a copy.
+fn stage_source(db: &Arc<Db>, data: &Path, sha: &str, run_dir: &Path) -> anyhow::Result<PathBuf> {
+    let ext: String = db
+        .read(|c| Ok(c.query_row("SELECT ext FROM files WHERE sha256 = ?", [sha], |r| r.get::<_, String>(0)).optional()?))?
+        .ok_or_else(|| anyhow::anyhow!("no files row for sha {}", clip400(sha)))?;
+    let src = Store::new(data).original_path(sha, &ext);
+    let dest = run_dir.join(format!("zwerk-{sha}.{ext}"));
+    if dest.exists() {
+        return Ok(dest);
+    }
+    if std::fs::hard_link(&src, &dest).is_err() {
+        std::fs::copy(&src, &dest).map_err(|e| anyhow::anyhow!("{}: {e}", src.display()))?;
+    }
+    Ok(dest)
+}
+
+/// One rig progress line (`LABPROGRESS import` · `render 3 8` · `sheet`) → the phase the cockpit shows.
+fn progress_phase(p: &str) -> Option<String> {
+    let w: Vec<&str> = p.split_whitespace().collect();
+    match w.as_slice() {
+        ["import"] => Some("importing model".into()),
+        ["fit"] => Some("framing model".into()),
+        ["render", i, n] => Some(format!("rendering view {i}/{n}")),
+        ["sheet"] => Some("building sprite sheet".into()),
+        _ => None,
+    }
+}
+
+/// The human-readable reason a rig run failed: the rig's own `{"ok":false,"error":…}` line when it
+/// wrote one, else the last lines of stderr (Blender's traceback ends with the actual exception).
+fn rig_failure(code: i32, stdout: &str, stderr: &str) -> String {
+    let own = stdout.lines().rev().find_map(|l| {
+        let v: Value = serde_json::from_str(l.trim()).ok()?;
+        (v["ok"].as_bool() == Some(false)).then(|| v["error"].as_str().unwrap_or("").to_string())
+    });
+    if let Some(msg) = own.filter(|m| !m.trim().is_empty()) {
+        return format!("Blender: {}", msg.trim());
+    }
+    let tail: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let tail = tail[tail.len().saturating_sub(3)..].join(" · ");
+    if tail.is_empty() { format!("Blender exited with code {code} and no message") } else { format!("Blender (exit {code}): {tail}") }
+}
+
+/// Spawn `<blender> --background --factory-startup --python <rig> -- --job <job>`, stream its stdout
+/// line by line (`on_line(Some(progress))` for a `LABPROGRESS …` line, `on_line(None)` otherwise; it
+/// answers false to stop the run), collect stderr, and kill Blender after `timeout` or on a stop
+/// (dropping the future drops the child; `kill_on_drop` then stops Blender).
+async fn run_blender(
+    bin: &str,
+    rig: &Path,
+    job: &Path,
+    timeout: Duration,
+    mut on_line: impl FnMut(Option<&str>) -> bool + Send,
+) -> anyhow::Result<(i32, String, String)> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     let mut cmd = tokio::process::Command::new(bin);
     cmd.arg("--background")
         .arg("--factory-startup")
@@ -986,17 +1068,32 @@ async fn run_blender(bin: &str, rig: &Path, job: &Path, timeout: Duration) -> an
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let child = cmd.spawn().map_err(|e| anyhow::anyhow!("Start fehlgeschlagen ({bin}): {e}"))?;
-    let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(anyhow::anyhow!("{e}")),
-        Err(_) => return Err(anyhow::anyhow!("Zeitüberschreitung nach {} s", timeout.as_secs())),
+    let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("could not start {bin}: {e}"))?;
+    let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout pipe"))?;
+    let mut stderr = child.stderr.take().ok_or_else(|| anyhow::anyhow!("no stderr pipe"))?;
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf).await;
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let work = async move {
+        let mut lines = BufReader::new(stdout).lines();
+        let mut out = String::new();
+        while let Some(line) = lines.next_line().await? {
+            if !on_line(line.strip_prefix("LABPROGRESS ").map(str::trim)) {
+                return Err(anyhow::anyhow!("stopped"));
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
+        let status = child.wait().await?;
+        anyhow::Ok((status.code().unwrap_or(-1), out))
     };
-    Ok((
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    ))
+    let (code, out) = match tokio::time::timeout(timeout, work).await {
+        Ok(r) => r?,
+        Err(_) => return Err(anyhow::anyhow!("timed out after {} s", timeout.as_secs())),
+    };
+    Ok((code, out, err_task.await.unwrap_or_default()))
 }
 
 /// The rig's contract: its last stdout line is `{"ok":true,"frames":[…],"sheet":…}`. Search backwards
@@ -1295,6 +1392,18 @@ mod tests {
         strata: AtomicBool,
         hooks_fired: AtomicUsize,
         renews: AtomicUsize,
+    }
+
+    /// The contract with the rig: every `LABPROGRESS …` line `tools/factorize/rig.py::progress` prints
+    /// must land on a phase here — a rig line that falls through the match would leave the cockpit
+    /// showing the previous phase for the rest of the run.
+    #[test]
+    fn rig_progress_lines_become_phases() {
+        assert_eq!(progress_phase("import").as_deref(), Some("importing model"));
+        assert_eq!(progress_phase("fit").as_deref(), Some("framing model"));
+        assert_eq!(progress_phase("render 3 8").as_deref(), Some("rendering view 3/8"));
+        assert_eq!(progress_phase("sheet").as_deref(), Some("building sprite sheet"));
+        assert_eq!(progress_phase("unknown stage"), None, "a rig line we do not know leaves the phase as it is");
     }
 
     fn ms() -> u64 {
@@ -1907,7 +2016,7 @@ mod tests {
         );
 
         assert_eq!(r["status"], "done", "run did not finish: {r}");
-        assert_eq!(r["phase"], "fertig");
+        assert_eq!(r["phase"], "done", "the Blender path reports its phases in English (ADR 0018)");
         let out = r["output_path"].as_str().unwrap();
         assert!(out.ends_with("preview.png"), "output_path points at preview.png: {out}");
         assert!(std::path::Path::new(out).exists(), "preview.png exists");

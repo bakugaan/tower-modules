@@ -853,6 +853,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tower",
  "tower-core",
  "tower-files",
  "tower-queue",
