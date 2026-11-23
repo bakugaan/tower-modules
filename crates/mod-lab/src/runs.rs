@@ -93,7 +93,7 @@ pub fn enqueue_many(db: &Db, req: &NewRun, images: &[i64], actor: &str) -> Resul
 }
 
 const RUN_COLS: &str = "run_id, artikel_no, product_id, tool, params_json, source_sha, comfy_prompt_id, status, phase, \
-    error, output_path, actor, attempts, created_at, started_at, finished_at";
+    error, output_path, actor, attempts, created_at, started_at, finished_at, subject_entity, subject_id";
 
 fn run_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     let params_raw: String = r.get(4)?;
@@ -114,6 +114,10 @@ fn run_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "created_at": r.get::<_, String>(13)?,
         "started_at": r.get::<_, Option<String>>(14)?,
         "finished_at": r.get::<_, Option<String>>(15)?,
+        // the generalized subject (ADR 0026 step 2): 'products' + the product id for zwerk's runs,
+        // an app-neutral 'upload' + 0 for a run with no product at all.
+        "subject_entity": r.get::<_, String>(16)?,
+        "subject_id": r.get::<_, Option<i64>>(17)?,
     }))
 }
 
@@ -224,9 +228,9 @@ pub fn transform(db: &Db, data: &Path, req: &TransformReq, actor: &str) -> Resul
         let tx = c.transaction()?;
         let ts = now();
         tx.execute(
-            "INSERT INTO lab_runs (artikel_no, product_id, tool, params_json, source_sha, status, phase, actor, created_at, started_at, finished_at) \
-             VALUES (?, ?, 'flip', ?, ?, 'done', 'fertig', ?, ?, ?, ?)",
-            rusqlite::params![req.artikel_no, product_id, params.to_string(), source_sha, actor, ts, ts, ts],
+            "INSERT INTO lab_runs (artikel_no, product_id, tool, params_json, source_sha, status, phase, actor, created_at, started_at, finished_at, subject_entity, subject_id) \
+             VALUES (?, ?, 'flip', ?, ?, 'done', 'fertig', ?, ?, ?, ?, 'products', ?)",
+            rusqlite::params![req.artikel_no, product_id, params.to_string(), source_sha, actor, ts, ts, ts, product_id],
         )?;
         let id = tx.last_insert_rowid();
         let p = output_path(data, id);
@@ -307,8 +311,20 @@ pub fn enqueue(db: &Db, req: &NewRun, actor: &str) -> Result<(i64, i64)> {
         }
     };
 
-    // 1. resolve the product, its source picture and the final prompt (all reads, no write yet).
-    let product_id = product_id_of(db, req.artikel_no)?;
+    // 1. resolve the SUBJECT (a product, or — for an app with no products — the caller's uploaded
+    //    file), its source picture and the final prompt (all reads, no write yet). `artikel_no == 0`
+    //    is the app-neutral "no product" marker (ADR 0026 step 2): the run's subject becomes
+    //    ('upload', 0) and its product_id 0. zwerk never sends 0, so its path is byte-for-byte
+    //    unchanged — same validation, same error messages, same rows.
+    let (product_id, subject_entity, subject_id): (i64, &str, i64) = if req.artikel_no == 0 {
+        if req.upload_sha.is_none() && req.from_run.is_none() {
+            bail!("ohne Produkt (artikel_no 0) braucht der Lauf ein hochgeladenes Bild (upload_sha)");
+        }
+        (0, "upload", 0)
+    } else {
+        let pid = product_id_of(db, req.artikel_no)?;
+        (pid, "products", pid)
+    };
     // from_run: the chain keeps the ORIGINAL source_sha, so "Bild ersetzen" still replaces the product
     // image the first run was made from; the worker reads the run's output instead.
     let source_sha = match req.from_run {
@@ -394,9 +410,9 @@ pub fn enqueue(db: &Db, req: &NewRun, actor: &str) -> Result<(i64, i64)> {
 
     let (run_id, queue_position) = db.write(|c| {
         c.execute(
-            "INSERT INTO lab_runs (artikel_no, product_id, tool, params_json, source_sha, status, phase, actor, created_at) \
-             VALUES (?, ?, ?, ?, ?, 'pending', 'wartet', ?, ?)",
-            rusqlite::params![req.artikel_no, product_id, tool.id, json!(params).to_string(), source_sha, actor, now()],
+            "INSERT INTO lab_runs (artikel_no, product_id, tool, params_json, source_sha, status, phase, actor, created_at, subject_entity, subject_id) \
+             VALUES (?, ?, ?, ?, ?, 'pending', 'wartet', ?, ?, ?, ?)",
+            rusqlite::params![req.artikel_no, product_id, tool.id, json!(params).to_string(), source_sha, actor, now(), subject_entity, subject_id],
         )?;
         let id = c.last_insert_rowid();
         // position in the queue the human sees: everything ahead of (and including) this run
@@ -811,4 +827,60 @@ pub fn paste_back(base: &Path, render: &[u8], b: &crate::graph::Box4, c: Option<
     let mut png = std::io::Cursor::new(Vec::new());
     out.write_to(&mut png, image::ImageFormat::Png)?;
     Ok(png.into_inner())
+}
+
+#[cfg(test)]
+mod subject_tests {
+    use super::*;
+
+    /// Temp DB with the core + lab schema and one fake file in the store — app-neutral: no app crate,
+    /// no `products` table, no domain rows (mirrors the worker tests' `setup`).
+    fn setup(tag: &str) -> (Db, PathBuf, String) {
+        crate::test_init();
+        let dir = std::env::temp_dir().join(format!("zwerk-lab-runs-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("zwerk.db")).unwrap();
+        let sha = format!("{tag}{}", "b".repeat(56 - tag.len()));
+        let path = Store::new(&dir).original_path(&sha, "png");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"source-png-bytes").unwrap();
+        db.write(|c| {
+            Ok(c.execute("INSERT INTO files (sha256, ext, mime, bytes, created_at) VALUES (?, 'png', 'image/png', 16, ?)", rusqlite::params![sha, now()])?)
+        })
+        .unwrap();
+        (db, dir, sha)
+    }
+
+    /// A run with no product at all: the subject is the caller's uploaded file, `product_id` is 0, and
+    /// the result file lives under the run dir — the module never needs a product to store or return a
+    /// result (ADR 0026 step 2).
+    #[test]
+    fn upload_run_has_no_product_an_app_neutral_subject_and_a_run_dir_output() {
+        let (db, dir, sha) = setup("upload");
+        let req = NewRun { artikel_no: 0, tool: "freisteller".into(), upload_sha: Some(sha.clone()), ..Default::default() };
+        let (id, pos) = enqueue(&db, &req, "tester").unwrap();
+        assert_eq!(pos, 1);
+        let run = get_run(&db, id).unwrap();
+        assert_eq!(run["status"], "pending");
+        assert_eq!(run["subject_entity"], "upload");
+        assert_eq!(run["subject_id"], 0);
+        assert_eq!(run["product_id"], 0);
+        assert_eq!(run["artikel_no"], 0);
+        assert_eq!(run["source_sha"], sha);
+        // the output path is product-free and under <data>/lab/runs/<run_id>/
+        let out = run["output_path"].as_str().map(PathBuf::from).unwrap_or_else(|| output_path(&dir, id));
+        assert!(out.ends_with(Path::new("lab").join("runs").join(id.to_string()).join("out.png")), "output under the run dir: {}", out.display());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `artikel_no = 0` with neither an upload nor a chained run is refused, app-neutral.
+    #[test]
+    fn upload_run_without_a_source_is_refused() {
+        let (db, dir, _sha) = setup("nofile");
+        let req = NewRun { artikel_no: 0, tool: "freisteller".into(), ..Default::default() };
+        let err = enqueue(&db, &req, "tester").unwrap_err().to_string();
+        assert!(err.contains("upload_sha"), "message names the missing upload: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
