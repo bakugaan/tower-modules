@@ -101,9 +101,22 @@ impl LabEnv {
     }
 }
 
+/// The module page an instance serves as its front door when it declares no row entity (ADR 0026 §5).
+/// The shell renders it from the module's `ui_js` (`zw.pages.<id>` in the app's nav); this is the
+/// crate-side description of that page, so the routes, the UI and the tests read one surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LabPage {
+    /// Page id and hash: `#lab` (also the module id, `zw.pages.lab`).
+    pub id: &'static str,
+    /// Icon shown before the page title in the shell's nav.
+    pub icon: &'static str,
+}
+
 /// The app's configuration of the module (ADR 0026 §5: one crate, one **instance** per app). The app
-/// passes its own name so the registry route and the UI serve that app's tool set and labels, and the
-/// env prefix it reads so the engine switches are its own ([`LabEnv`]).
+/// passes its own name so the registry route and the UI serve that app's tool set and labels, the
+/// env prefix it reads so the engine switches are its own ([`LabEnv`]), and its **surface**: the row
+/// entity whose rows carry the cockpit actions, or `None` where the app has no such table and the
+/// module's front door is a page instead.
 #[derive(Debug, Clone)]
 pub struct LabInstance {
     /// The app's name (e.g. `zwerk`, `triebwerk`); the `/tools` route defaults to this app's tools.
@@ -111,12 +124,31 @@ pub struct LabInstance {
     /// Env-var prefix of this instance's engine switches (`ZWERK` for zwerk, `TW` for TriebWerk) —
     /// see [`LabEnv`]. All of the crate's lab env flags come from here, never a hardcoded app name.
     pub env_prefix: &'static str,
+    /// The entity whose rows carry the cockpit actions (zwerk: `products`). `None` = this app has no
+    /// such entity: [`row_actions`](LabInstance::row_actions) is then empty and the instance's front
+    /// door is a module page ([`page`](LabInstance::page)).
+    pub row_entity: Option<&'static str>,
 }
 
 impl LabInstance {
     /// This instance's env switches.
     pub fn env(&self) -> LabEnv {
         LabEnv::new(self.env_prefix)
+    }
+    /// The row actions this instance exposes: the two cockpit actions on its `row_entity`, or none
+    /// when it declares no row entity (a page-shaped instance opens the cockpit from its page).
+    pub fn row_actions(&self) -> &'static [RowAction] {
+        if self.row_entity.is_some() { ROW_ACTIONS } else { &[] }
+    }
+    /// The module page this instance serves, when it has no row entity. `None` for a row-shaped
+    /// instance — it reaches the cockpit through its row actions, not a page.
+    pub fn page(&self) -> Option<LabPage> {
+        self.row_entity.is_none().then_some(LabPage { id: ID, icon: "🎨" })
+    }
+    /// Whether this instance is page-shaped (no row entity): its front door is a module page and the
+    /// apply routes (attach the output to a product image) refuse — there is no product target.
+    pub fn page_shaped(&self) -> bool {
+        self.row_entity.is_none()
     }
 }
 
@@ -149,7 +181,7 @@ impl Module for LabModule {
         Some(web::routes(host, self.inst.clone()))
     }
     fn row_actions(&self) -> &'static [RowAction] {
-        ROW_ACTIONS
+        self.inst.row_actions()
     }
     fn mcp_tools(&self) -> Vec<McpTool> {
         mcp::tools()
@@ -163,7 +195,7 @@ impl Module for LabModule {
 /// any thread. The crate owns no domain tables, so this is all its tests need — no app crate involved.
 #[doc(hidden)]
 pub fn test_init() {
-    let mods: Vec<std::sync::Arc<dyn Module>> = vec![std::sync::Arc::new(LabModule::new(LabInstance { app: "zwerk", env_prefix: "ZWERK" }))];
+    let mods: Vec<std::sync::Arc<dyn Module>> = vec![std::sync::Arc::new(LabModule::new(LabInstance { app: "zwerk", env_prefix: "ZWERK", row_entity: Some("products") }))];
     tower_core::module::init_registry(&mods).unwrap();
 }
 
@@ -176,15 +208,34 @@ mod instance_tests {
     /// harness's own flag, is unrelated and stays as-is.)
     #[test]
     fn zwerk_instance_keeps_todays_env_var_names() {
-        let zwerk = LabInstance { app: "zwerk", env_prefix: "ZWERK" };
+        let zwerk = LabInstance { app: "zwerk", env_prefix: "ZWERK", row_entity: Some("products") };
         let env = zwerk.env();
         for suffix in ["LAB", "LAB_QUEUE", "LAB_UNIT", "LAB_COMFY", "LAB_STRATA", "LAB_MIN_RAM_GB"] {
             assert_eq!(env.name(suffix), format!("ZWERK_{suffix}"));
         }
         // a second app derives its own names from its own prefix — no app name is baked into the crate
-        let tw = LabInstance { app: "triebwerk", env_prefix: "TW" };
+        let tw = LabInstance { app: "triebwerk", env_prefix: "TW", row_entity: None };
         assert_eq!(tw.env().name("LAB"), "TW_LAB");
         assert_eq!(tw.env().name("LAB_QUEUE"), "TW_LAB_QUEUE");
+    }
+
+    /// The per-instance surface switch (ADR 0026 §5): an instance that declares a row entity keeps the
+    /// two cockpit row actions and exposes no page; an instance with no such entity exposes the module
+    /// page (`#lab`) and no row actions (its front door is the page, not a product row).
+    #[test]
+    fn surface_switch_follows_the_row_entity() {
+        let row_shaped = LabModule::new(LabInstance { app: "zwerk", env_prefix: "ZWERK", row_entity: Some("products") });
+        assert_eq!(row_shaped.row_actions().len(), 2, "a row-shaped instance keeps the two cockpit actions");
+        assert_eq!(row_shaped.row_actions().iter().map(|a| a.id).collect::<Vec<_>>(), vec!["lab", "lab-set"]);
+        assert_eq!(row_shaped.row_actions()[0].entity, "products");
+        assert!(row_shaped.inst.page().is_none(), "a row-shaped instance exposes no page");
+        assert!(!row_shaped.inst.page_shaped());
+
+        let page_shaped = LabModule::new(LabInstance { app: "triebwerk", env_prefix: "TW", row_entity: None });
+        assert!(page_shaped.row_actions().is_empty(), "a page-shaped instance exposes no row actions");
+        assert_eq!(page_shaped.inst.page(), Some(LabPage { id: "lab", icon: "🎨" }), "a page-shaped instance exposes the module page");
+        assert!(page_shaped.inst.page_shaped());
+        assert_eq!(page_shaped.ui_js(), row_shaped.ui_js(), "the page-shaped instance serves the same cockpit ui_js");
     }
 }
 
@@ -252,6 +303,7 @@ mod web {
             .route("/product/{artikel_no}", get(product_ref))
             .route("/transform", post(transform))
             .route("/info", get(info))
+            .route("/surface", get(surface))
             .layer(Extension(inst))
             .with_state(host)
     }
@@ -287,6 +339,20 @@ mod web {
         let req = runs::TransformReq { artikel_no: b.artikel_no, op: b.op, image: b.image, upload_sha: b.upload_sha, run_id: b.run_id, group: None };
         let run_id = join(tokio::task::spawn_blocking(move || runs::transform(&db, &data, &req, &actor))).await??;
         Ok(Json(json!({"run_id": run_id})))
+    }
+
+    // ── GET /surface — this instance's shape, so the ui_js knows whether it is a page or row actions ─
+
+    /// The surface switch of this instance (ADR 0026 §5): `page_shaped` = the front door is the module
+    /// page `#lab` (no row actions); otherwise the two cockpit row actions on `row_entity` are exposed.
+    /// The cockpit `ui_js` reads this at load to gate its own `zw.pages.lab` page. Static and app-neutral.
+    async fn surface(Extension(inst): Extension<Arc<LabInstance>>) -> R<Json<Value>> {
+        Ok(Json(json!({
+            "app": inst.app,
+            "page_shaped": inst.page_shaped(),
+            "row_entity": inst.row_entity,
+            "page": inst.page().map(|p| json!({ "id": p.id, "icon": p.icon })),
+        })))
     }
 
     // ── GET /info?sha=… | ?run=… — pixel size + data size of what the stage shows ───────────────────
@@ -498,6 +564,8 @@ mod web {
             tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<u8>, &'static str, bool, String)> {
                 let run = runs::get_run(&db, id)?;
                 let artikel = run["artikel_no"].as_i64().unwrap_or(0);
+                // a product run names its download AD-<nr>-lab-<id>; an upload (page) run has no AD number.
+                let base = if artikel > 0 { format!("AD-{artikel}") } else { "image".to_string() };
                 let path = run["output_path"].as_str().map(PathBuf::from).unwrap_or_else(|| runs::output_path(&data, id));
                 let png = std::fs::read(&path).map_err(|_| anyhow::anyhow!("output not found: run {id} hat keine Ausgabedatei"))?;
                 match dl.as_str() {
@@ -506,9 +574,9 @@ mod web {
                         let rgb = runs::flatten_white(img.to_rgba8());
                         let mut buf = std::io::Cursor::new(Vec::new());
                         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 92).encode_image(&rgb)?;
-                        Ok((buf.into_inner(), "image/jpeg", true, format!("AD-{artikel}-lab-{id}.jpg")))
+                        Ok((buf.into_inner(), "image/jpeg", true, format!("{base}-lab-{id}.jpg")))
                     }
-                    "png" => Ok((png, "image/png", true, format!("AD-{artikel}-lab-{id}.png"))),
+                    "png" => Ok((png, "image/png", true, format!("{base}-lab-{id}.png"))),
                     "" => Ok((png, "image/png", false, String::new())),
                     other => anyhow::bail!("dl muss jpg oder png sein, nicht '{other}'"),
                 }
@@ -579,7 +647,16 @@ mod web {
         as_: String,
     }
 
-    async fn apply_run(State(h): S, Path(id): Path<i64>, Json(b): Json<ApplyIn>) -> R<Json<Value>> {
+    /// Refuse the apply path on a page-shaped instance: without a product target there is nothing to
+    /// attach the output to — the run's output file itself is the result (ADR 0026 §5).
+    fn no_product_target() -> ApiError {
+        ApiError(StatusCode::CONFLICT, "Diese Instanz hat kein Produkt-Ziel — das Ergebnis ist die Ausgabedatei.".into())
+    }
+
+    async fn apply_run(State(h): S, Path(id): Path<i64>, Extension(inst): Extension<Arc<LabInstance>>, Json(b): Json<ApplyIn>) -> R<Json<Value>> {
+        if inst.page_shaped() {
+            return Err(no_product_target());
+        }
         let db = h.db.clone();
         let data = h.data.clone();
         let v = join(tokio::task::spawn_blocking(move || runs::apply(&db, &data, id, &b.as_, ACTOR))).await??;
@@ -597,7 +674,10 @@ mod web {
     }
 
     /// POST /apply-many {run_ids, as} — several finished runs of one product, one undo batch (0.8.14)
-    async fn apply_many(State(h): S, Json(b): Json<ApplyManyIn>) -> R<Json<Value>> {
+    async fn apply_many(State(h): S, Extension(inst): Extension<Arc<LabInstance>>, Json(b): Json<ApplyManyIn>) -> R<Json<Value>> {
+        if inst.page_shaped() {
+            return Err(no_product_target());
+        }
         let db = h.db.clone();
         let data = h.data.clone();
         let v = join(tokio::task::spawn_blocking(move || runs::apply_many(&db, &data, &b.run_ids, &b.as_, ACTOR))).await??;
@@ -612,7 +692,10 @@ mod web {
         name: Option<String>,
     }
 
-    async fn new_product_run(State(h): S, Path(id): Path<i64>, body: Option<Json<NewProductIn>>) -> R<Json<Value>> {
+    async fn new_product_run(State(h): S, Path(id): Path<i64>, Extension(inst): Extension<Arc<LabInstance>>, body: Option<Json<NewProductIn>>) -> R<Json<Value>> {
+        if inst.page_shaped() {
+            return Err(no_product_target());
+        }
         let name = body.and_then(|Json(b)| b.name).filter(|n| !n.trim().is_empty());
         let db = h.db.clone();
         let data = h.data.clone();

@@ -8,6 +8,12 @@
    tool tabs come from the module's tool registry (GET /api/m/lab/tools; labels from the kernel i18n), instant mirror buttons + px/data size under the stage
    (POST /transform, GET /info — no engine), queue tiles polling GET runs every 2 s
    (runs started via MCP show up too), Stop / JPG / PNG / Apply / new colour product.
+
+   Two front doors (ADR 0026 §5, one instance per app): a ROW-shaped instance (zwerk) opens this
+   cockpit from its two product row actions; a PAGE-shaped instance (TriebWerk, no products table)
+   exposes the module page `#lab` (`zw.pages.lab`, the app lists `lab` in its nav) — the same overlay
+   with no product: upload-only, every run an upload run, no apply / new product, the output file is
+   the result. `GET /api/m/lab/surface` reports which shape the instance has.
    Behaviour ported from hermes-web's imagelab.js (swatch = mean colour of the central 60 %,
    white plate); restyled on zwerk's app.css tokens. No inline handlers (CSP). */
 (function () {
@@ -215,7 +221,8 @@
   // inside a set, new product → detail) the entry is rewritten in place instead.
   function closeLab(nav) {
     if (!U) return;
-    if (nav === true && history.state && history.state.zwlab) { history.back(); return; }
+    // the module page owns the hash (#lab); only a cockpit that pushed its own entry steps back over it
+    if (nav === true && !U.upload && history.state && history.state.zwlab) { history.back(); return; }
     teardown(true);
   }
   function teardown(restore) {
@@ -269,14 +276,22 @@
     // GET /api/rows/{entity}/{id} nests the fields under `values` (title = name); flatten them here
     // or artikel_no is undefined and POST /runs is rejected (422 "Error", 2026-11-10).
     const v = row.values || {};
-    row = Object.assign({}, row, { artikel_no: row.artikel_no ?? v.artikel_no, name: row.name ?? v.name ?? row.title });
-    const nr = Number(row.artikel_no);
-    if (!Number.isFinite(nr) || nr <= 0) { toast('Image Lab: Produkt hat keine Artikel-Nr.', 'err'); return; }
+    // Module-page cockpit (a page-shaped instance, ADR 0026 §5): no product row at all — the only
+    // source is the user's upload and every run is an upload run (artikel_no 0, subject 'upload').
+    const pageMode = !!opts.upload;
+    if (pageMode) {
+      row = Object.assign({}, row, { artikel_no: 0, name: '' });
+    } else {
+      row = Object.assign({}, row, { artikel_no: row.artikel_no ?? v.artikel_no, name: row.name ?? v.name ?? row.title });
+      const n = Number(row.artikel_no);
+      if (!Number.isFinite(n) || n <= 0) { toast('Image Lab: Produkt hat keine Artikel-Nr.', 'err'); return; }
+    }
+    const nr = Number(row.artikel_no) || 0;
     const prevHash = opts.prevHash != null ? opts.prevHash : location.hash;
     const last = lastGet();
     const st = {
-      el: null, timer: 0, busy: false, prevHash, productId: row.id, nr,
-      images: row.images || [], uploads: [],
+      el: null, timer: 0, busy: false, prevHash, productId: row.id, nr, upload: pageMode,
+      images: pageMode ? [] : (row.images || []), uploads: [],
       source: { i: Number.isInteger(image) && image >= 0 && image < (row.images || []).length ? image : 0 },   // {i: position} or {sha, ext} (uploaded file)
       tool: MODE_LABEL[opts.tool] ? opts.tool : MODE_LABEL[last.tool] ? last.tool : (LAB_TOOLS[0] || {}).id,
       runs: [], status: null, selected: null,
@@ -289,7 +304,9 @@
 
     // ── header ──
     const pill = h('span', { class: 'lab-pill' }, '…');
-    const title = '🎨 Image Lab — AD-' + nr + (row.name ? ' ' + row.name : '') + (set ? ' · ' + (set.findIndex(x => x.id === row.id) + 1) + '/' + set.length + ' ausgewählt' : '');
+    const title = pageMode
+      ? '🎨 Image Lab'
+      : '🎨 Image Lab — AD-' + nr + (row.name ? ' ' + row.name : '') + (set ? ' · ' + (set.findIndex(x => x.id === row.id) + 1) + '/' + set.length + ' ausgewählt' : '');
     const head = h('div', { class: 'lab-head' },
       h('button', { class: 'btn lab-close', title: 'Schließen (' + K('app.escape') + ') · ' + K('lab.prev') + '/' + K('lab.next') + ': vorheriges/nächstes Bild · ' + K('lab.flip') + ': Ergebnis ↔ sein Original · ' + K('lab.select_all') + ': alle Bilder wählen', onclick: () => closeLab(true) }, '✕ Schließen'),
       h('div', { class: 'lab-title', title }, title),
@@ -364,7 +381,7 @@
         strip.appendChild(cell);
       });
       if (!set && !st.images.length && !st.uploads.length) {
-        strip.appendChild(h('div', { class: 'lab-stage-empty' }, 'Dieses Produkt hat keine Bilder — oben eigenes Bild hochladen.'));
+        strip.appendChild(h('div', { class: 'lab-stage-empty' }, st.upload ? 'Eigenes Bild oben hochladen — dann Freisteller starten.' : 'Dieses Produkt hat keine Bilder — oben eigenes Bild hochladen.'));
       }
     }
 
@@ -612,7 +629,7 @@
         stageBar.appendChild(h('span', { class: 'lab-hint' }, st.box ? 'Nachbessern: Bereich gesetzt — Starten rechnet nur ihn neu' : 'Nachbessern: Bereich im Ergebnis aufziehen'));
         if (st.box) stageBar.appendChild(h('button', { class: 'btn sm', onclick: () => { st.box = null; paintStage(); } }, 'Bereich löschen'));
         mirrorBtns().forEach(b => stageBar.appendChild(b));
-        stageBar.appendChild(replaceBtn(run));
+        if (!st.upload) stageBar.appendChild(replaceBtn(run));
         stageView.appendChild(img);
         armBox(img, 'r' + run.run_id); placeBox();
         paintInfo('run=' + run.run_id);
@@ -747,11 +764,15 @@
       }
       const dls = [];
       if (run.status === 'done') {
-        acts.push(h('button', { class: 'btn sm', onclick: () => applyRun(run.run_id, 'append') }, 'Zu den Bildern hinzufügen'));
-        if (run.tool === 'umfaerben') acts.push(h('button', { class: 'btn sm', onclick: () => newProduct(run.run_id) }, 'Als neues Produkt anlegen'));
-        acts.push(replaceBtn(run));
-        dls.push(h('a', { class: 'btn sm', href: '/api/m/lab/view/' + run.run_id + '?dl=jpg', download: 'AD-' + run.artikel_no + '-lab-' + run.run_id + '.jpg' }, 'JPG'));
-        dls.push(h('a', { class: 'btn sm', href: '/api/m/lab/view/' + run.run_id + '?dl=png', download: 'AD-' + run.artikel_no + '-lab-' + run.run_id + '.png' }, 'PNG'));
+        // no product target on a page-shaped instance: the output file itself is the result
+        if (!st.upload) {
+          acts.push(h('button', { class: 'btn sm', onclick: () => applyRun(run.run_id, 'append') }, 'Zu den Bildern hinzufügen'));
+          if (run.tool === 'umfaerben') acts.push(h('button', { class: 'btn sm', onclick: () => newProduct(run.run_id) }, 'Als neues Produkt anlegen'));
+          acts.push(replaceBtn(run));
+        }
+        const fbase = (run.artikel_no ? 'AD-' + run.artikel_no : 'image') + '-lab-' + run.run_id;
+        dls.push(h('a', { class: 'btn sm', href: '/api/m/lab/view/' + run.run_id + '?dl=jpg', download: fbase + '.jpg' }, 'JPG'));
+        dls.push(h('a', { class: 'btn sm', href: '/api/m/lab/view/' + run.run_id + '?dl=png', download: fbase + '.png' }, 'PNG'));
       }
       if (run.status !== 'pending' && run.status !== 'running') {
         dls.push(h('span', { class: 'lab-sp' }));
@@ -804,7 +825,7 @@
       if (errs.length) kids.push(h('div', { class: 'lab-err' }, errs.map(r => '#' + r.run_id + ': ' + r.error).join(' · ')));
       const acts = [];
       if (active.length) acts.push(h('button', { class: 'btn sm danger', onclick: async () => { for (const r of active) await stopRun(r.run_id); } }, 'Alle stoppen'));
-      if (done.length) {
+      if (done.length && !st.upload) {
         const ids = picked.map(r => r.run_id);
         acts.push(h('button', { class: 'btn sm', disabled: !ids.length, onclick: () => applyMany(ids, 'append') }, 'Zu den Bildern hinzufügen (' + ids.length + ')'));
         acts.push(h('button', { class: 'btn sm primary', disabled: !ids.length, title: 'Ersetzt die Ausgangsbilder aller ✓-Ergebnisse auf einmal (ein Rückgängig stellt alle wieder her)', onclick: ev => { ev.stopPropagation(); applyMany(ids, 'replace'); } }, 'Bild ersetzen (' + ids.length + ')'));
@@ -844,6 +865,8 @@
       const body = { artikel_no: nr, tool: st.tool };
       // a box drawn on a shown result = Nachbessern from that result (only the box changes)
       const fix = st.box && /^r\d+$/.test(st.boxKey || '') && st.selected === Number(st.boxKey.slice(1));
+      // page-shaped cockpit: there is no product image to fall back on — the upload is the source
+      if (st.upload && !fix && !st.source.sha && st.multi.length <= 1) { warn('Erst ein Bild hochladen.'); return; }
       if (fix) { body.from_run = st.selected; body.bbox = st.box; }
       else if (st.multi.length > 1) body.images = st.multi.slice();
       else if (st.source.sha) body.upload_sha = st.source.sha; else body.image = st.source.i;
@@ -902,7 +925,7 @@
         // finished runs → system notification when zwerk is not in front (desktop app + browser, sysNotify in app.js)
         st.runs.filter(r => wasActive.has(r.run_id) && (r.status === 'done' || r.status === 'error')).forEach(r => {
           const what = RUN_LABEL[r.tool] || r.tool;
-          sysNotify(r.status === 'done' ? '🎨 Image Lab fertig' : '🎨 Image Lab Fehler', 'AD-' + nr + ' · ' + what + ' #' + r.run_id);
+          sysNotify(r.status === 'done' ? '🎨 Image Lab fertig' : '🎨 Image Lab Fehler', (st.upload ? 'Image Lab' : 'AD-' + nr) + ' · ' + what + ' #' + r.run_id);
         });
         paintStatus();
         paintGo();
@@ -914,7 +937,7 @@
     // Cmd/Ctrl+Z (app.js) undid something → reload the product's pictures and the queue
     st.onUndone = async () => {
       if (U !== st) return;
-      try { const row2 = await api('/api/rows/products/' + st.productId); st.images = row2.images || []; paintSources(); } catch (e) { /* best effort */ }
+      if (!st.upload) { try { const row2 = await api('/api/rows/products/' + st.productId); st.images = row2.images || []; paintSources(); } catch (e) { /* best effort */ } }
       refresh();
     };
     document.addEventListener('zw:undone', st.onUndone);
@@ -1003,7 +1026,8 @@
     // ── mount ──
     st.el = h('div', { class: 'lab-overlay' }, head, h('div', { class: 'lab-body' }, left, main, queue));
     document.body.appendChild(st.el);
-    if (reuse) history.replaceState({ zwlab: 1 }, '', '#lab=' + nr); else history.pushState({ zwlab: 1 }, '', '#lab=' + nr);
+    // a page-shaped cockpit sits on the module page (#lab) the shell already pushed — don't touch the hash
+    if (!st.upload) { if (reuse) history.replaceState({ zwlab: 1 }, '', '#lab=' + nr); else history.pushState({ zwlab: 1 }, '', '#lab=' + nr); }
     document.addEventListener('keydown', escKey);
     setMode(st.tool);
     paintSwatch();
@@ -1014,7 +1038,20 @@
     st.timer = setInterval(tick, 2000);
   }
 
-  // ── entry points ──────────────────────────────────────────────────────────────────────────────
+  // ── entry points: the module page (a page-shaped instance) and the row actions (a row-shaped one) ──
+  // Surface switch (ADR 0026 §5): the cockpit ui_js is served to every instance, but the page opens the
+  // no-product cockpit only where the instance declares no row entity. A row-shaped instance keeps its
+  // two row actions and never gets a `lab` entry in the app's nav — show() then no-ops as a safeguard.
+  let LAB_SURFACE = null;
+  api('/api/m/lab/surface').then(d => { LAB_SURFACE = d || null; }).catch(() => {});
+  // Page-shaped cockpit: no product row — the source is the user's upload and every run is an upload run.
+  function openLabUpload() { openLab({ id: 0, artikel_no: 0, name: '' }, 0, { upload: true }); }
+  function showLabPage() {
+    if (LAB_SURFACE && LAB_SURFACE.page_shaped === false) return;   // product-bound instance: no page here
+    openLabUpload();
+  }
+  zw.pages.lab = { title: 'Image Lab', icon: '🎨', show: showLabPage };
+
   zw.registerModule({
     id: 'lab',
     actions: {
