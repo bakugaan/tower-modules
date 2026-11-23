@@ -51,6 +51,16 @@ pub const TOOLS: &[LabTool] = &[
         apps: &["zwerk"],
         backend: LabBackend::Graph,
     },
+    LabTool {
+        // A Process tool: a headless Blender run (tools/factorize/rig.py) turning an uploaded 3D
+        // model into directional sprites. No ComfyUI, no GPU, no queue — the worker runs it locally.
+        // TriebWerk-only for now; the model is the run's uploaded file (source_sha), not a product.
+        id: "factorize",
+        label_key: "lab.tool.factorize",
+        params: &["model", "directions", "seed", "target_px", "post"],
+        apps: &["triebwerk"],
+        backend: LabBackend::Process,
+    },
 ];
 
 /// Legacy mode string → current tool id. Accepted on input (old clients, old rows), never emitted.

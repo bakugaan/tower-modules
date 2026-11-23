@@ -42,6 +42,7 @@ use tower_core::{Db, now};
 use tower_files::Store;
 
 use crate::graph::{Job, build_graph};
+use crate::tools::LabBackend;
 use crate::{LabEnv, LabInstance};
 
 /// The systemd unit hosting ComfyUI (user unit, managed via `systemctl --user`).
@@ -838,6 +839,12 @@ pub async fn run_loop(db: Arc<Db>, data: PathBuf, engine: Arc<dyn Engine>, cfg: 
 /// hook replaces the up-front unload), then the attempt, then step-done; daemon unreachable ⇒ today's path.
 async fn process(db: &Arc<Db>, data: &Path, engine: &Arc<dyn Engine>, cfg: &Config, row: RunRow) {
     let id = row.run_id;
+    // ADR 0026: a Process tool is a local CPU job (headless Blender). No GPU, no Strata hand-off, no
+    // tower-queue admission, no ComfyUI unit — none of that applies; it runs synchronously here.
+    if crate::tools::get(&row.tool).map(|t| t.backend) == Some(LabBackend::Process) {
+        process_local(db, data, engine, cfg, row).await;
+        return;
+    }
     if cfg.queue {
         mark_running(db, engine.as_ref(), id, "wartet auf GPU-Freigabe").await;
         let warm = engine.unit_active().await;
@@ -865,6 +872,144 @@ async fn process(db: &Arc<Db>, data: &Path, engine: &Arc<dyn Engine>, cfg: &Conf
         mark_running(db, engine.as_ref(), id, "warte auf Chat-Modell").await;
     }
     attempt(db, data, engine, cfg, row, false).await;
+}
+
+/// Hard wall-clock limit for one local Process run (a Blender factorize of up to 8 directions).
+const PROCESS_JOB_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// The absolute Blender binary for Process tools: the instance env (`TW_BLENDER` / `ZWERK_BLENDER`),
+/// else the per-user install (`$HOME/.local/bin/blender` — a systemd user unit has no `~/.local/bin`
+/// on PATH, so a bare `blender` would not resolve), else plain `blender`.
+pub fn blender_bin(env: LabEnv) -> String {
+    if let Some(b) = env.var("BLENDER") {
+        if !b.trim().is_empty() {
+            return b;
+        }
+    }
+    match std::env::var_os("HOME") {
+        Some(h) => format!("{}/.local/bin/blender", Path::new(&h).display()),
+        None => "blender".to_string(),
+    }
+}
+
+/// The Process path: a local CPU tool (headless Blender, `tools/factorize/rig.py`). It runs to
+/// completion right here — no tower-queue, no Strata hand-off, no RAM guard, no ComfyUI unit — and
+/// writes the run's files into `<data>/lab/runs/<id>/`. `output_path` becomes `preview.png`, so the
+/// existing `/view/{id}` still serves a picture; the full file list lands in `outputs_json`.
+async fn process_local(db: &Arc<Db>, data: &Path, engine: &Arc<dyn Engine>, cfg: &Config, row: RunRow) {
+    let id = row.run_id;
+    mark_running(db, engine.as_ref(), id, "Blender rechnet").await;
+
+    let params: Value = serde_json::from_str(&row.params_json).unwrap_or(Value::Null);
+    let run_dir = data.join("lab").join("runs").join(id.to_string());
+    if let Err(e) = std::fs::create_dir_all(&run_dir) {
+        fail(db, id, &format!("Lauf-Ordner: {e}"));
+        return;
+    }
+    // stage the model blob under its stored name (`zwerk-<sha>.<ext>`) so Blender imports by suffix
+    let (name, bytes) = match read_source(db, data, &row.source_sha) {
+        Ok(v) => v,
+        Err(e) => {
+            fail(db, id, &clip400(&format!("Modell: {e:#}")));
+            return;
+        }
+    };
+    let model_path = run_dir.join(&name);
+    if let Err(e) = std::fs::write(&model_path, &bytes) {
+        fail(db, id, &format!("Modell schreiben: {e}"));
+        return;
+    }
+
+    let job = json!({
+        "model": model_path.display().to_string(),
+        "out": run_dir.display().to_string(),
+        "directions": params["directions"].as_i64().unwrap_or(1),
+        "seed": params["seed"].as_u64().unwrap_or(0),
+        "target_px": params["target_px"].as_i64().unwrap_or(256),
+        "post": params["post"].as_str().unwrap_or("off"),
+        "sheet": true,
+    });
+    let job_path = run_dir.join("job.json");
+    let rig_path = run_dir.join("rig.py");
+    if let Err(e) = std::fs::write(&job_path, serde_json::to_vec_pretty(&job).unwrap_or_default()) {
+        fail(db, id, &format!("job.json: {e}"));
+        return;
+    }
+    // embed the rig so the run needs no path into the repo at all
+    if let Err(e) = std::fs::write(&rig_path, include_str!("../tools/factorize/rig.py")) {
+        fail(db, id, &format!("rig.py: {e}"));
+        return;
+    }
+
+    let bin = blender_bin(cfg.env);
+    tracing::info!("lab run {id}: factorize — Blender {bin}");
+    let (code, stdout, stderr) = match run_blender(&bin, &rig_path, &job_path, PROCESS_JOB_TIMEOUT).await {
+        Ok(t) => t,
+        Err(e) => {
+            fail(db, id, &clip400(&format!("Blender: {e:#}")));
+            return;
+        }
+    };
+    let parsed = parse_rig_output(&stdout);
+    if code != 0 || parsed.is_none() {
+        let detail = if stderr.trim().is_empty() { stdout.clone() } else { stderr.clone() };
+        fail(db, id, &clip400(&format!("Blender (exit {code}): {}", detail.trim())));
+        return;
+    }
+    let outputs = parsed.unwrap();
+
+    let preview = run_dir.join("preview.png");
+    let path = preview.display().to_string();
+    let outputs_json = serde_json::to_string(&json!({"frames": outputs["frames"], "sheet": outputs["sheet"]})).unwrap_or_default();
+    match db.write(|c| {
+        Ok(c.execute(
+            "UPDATE lab_runs SET status = 'done', phase = 'fertig', error = NULL, output_path = ?, outputs_json = ?, finished_at = ? WHERE run_id = ? AND status = 'running'",
+            rusqlite::params![path, outputs_json, now(), id],
+        )?)
+    }) {
+        Ok(_) => tracing::info!("lab run {id}: fertig → {path}"),
+        Err(e) => tracing::warn!("lab worker {id}: done: {e:#}"),
+    }
+}
+
+/// Spawn `<blender> --background --factory-startup --python <rig> -- --job <job>`, collect its output
+/// and kill it after `timeout` (the timeout drops the `wait` future; `kill_on_drop` then stops Blender).
+async fn run_blender(bin: &str, rig: &Path, job: &Path, timeout: Duration) -> anyhow::Result<(i32, String, String)> {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.arg("--background")
+        .arg("--factory-startup")
+        .arg("--python")
+        .arg(rig)
+        .arg("--")
+        .arg("--job")
+        .arg(job)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd.spawn().map_err(|e| anyhow::anyhow!("Start fehlgeschlagen ({bin}): {e}"))?;
+    let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(anyhow::anyhow!("{e}")),
+        Err(_) => return Err(anyhow::anyhow!("Zeitüberschreitung nach {} s", timeout.as_secs())),
+    };
+    Ok((
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+/// The rig's contract: its last stdout line is `{"ok":true,"frames":[…],"sheet":…}`. Search backwards
+/// past Blender's own chatter for that line; anything else (or `ok:false`) is a failure.
+fn parse_rig_output(stdout: &str) -> Option<Value> {
+    stdout.lines().rev().find_map(|l| {
+        let t = l.trim();
+        if t.is_empty() {
+            return None;
+        }
+        let v: Value = serde_json::from_str(t).ok()?;
+        (v["ok"].as_bool() == Some(true)).then_some(v)
+    })
 }
 
 /// unload (skipped when the queue granted) → RAM guard → engine up → upload → prompt → settle.
@@ -1691,5 +1836,94 @@ mod tests {
         assert!(fake.stopped.load(Ordering::SeqCst), "unit stopped after the idle window");
         assert!(crate::runs::worker_alive(&db).unwrap(), "the loop keeps the heartbeat fresh");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// END-TO-END: the real Process path against a REAL Blender and a REAL `.glb`. Gated: set
+    /// `TW_LAB_E2E_GLB` to a model file (and optionally `TW_LAB_E2E_DIR` to a scratch data dir);
+    /// without the var the test is a no-op so the suite stays offline and fast. It drives the compiled
+    /// worker path — `enqueue` → `process` → `process_local` → Blender — never rig.py directly.
+    #[tokio::test]
+    async fn factorize_process_path_against_real_blender() {
+        let Ok(glb) = std::env::var("TW_LAB_E2E_GLB") else {
+            eprintln!("TW_LAB_E2E_GLB unset — skipping the real-Blender factorize proof");
+            return;
+        };
+        crate::test_init();
+        let dir = std::env::var_os("TW_LAB_E2E_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("zwerk-lab-factorize-e2e-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Db::open(&dir.join("zwerk.db")).unwrap());
+
+        // store the real model under a fixed sha and register it in `files` (as the upload route would)
+        let bytes = std::fs::read(&glb).unwrap();
+        let sha = format!("e2efactorize{}", "0".repeat(64 - "e2efactorize".len()));
+        let store = Store::new(&dir);
+        let mpath = store.original_path(&sha, "glb");
+        std::fs::create_dir_all(mpath.parent().unwrap()).unwrap();
+        std::fs::write(&mpath, &bytes).unwrap();
+        db.write(|c| {
+            Ok(c.execute(
+                "INSERT INTO files (sha256, ext, mime, bytes, created_at) VALUES (?, 'glb', 'model/gltf-binary', ?, ?)",
+                rusqlite::params![sha, bytes.len() as i64, now()],
+            )?)
+        })
+        .unwrap();
+
+        // enqueue through the real, validated path (a Process tool: no Klein prompt)
+        let req = crate::runs::NewRun {
+            artikel_no: 0,
+            tool: "factorize".into(),
+            upload_sha: Some(sha.clone()),
+            directions: Some(1),
+            target_px: Some(256),
+            post: Some("off".into()),
+            app: Some("triebwerk".into()),
+            ..Default::default()
+        };
+        let (id, _) = crate::runs::enqueue(&db, &req, "e2e").unwrap();
+
+        // the engine must stay untouched: the Process path uses none of it
+        let fake = Fake::new(HistoryMode::Empty);
+        let engine: Arc<dyn Engine> = fake.clone();
+        process(&db, &dir, &engine, &cfg(), reload_row(&db, id)).await;
+
+        let r = row(&db, id);
+        println!("PROOF run row = {}", serde_json::to_string_pretty(&r).unwrap());
+        let run_dir = dir.join("lab").join("runs").join(id.to_string());
+        println!("PROOF run dir {}:", run_dir.display());
+        if let Ok(rd) = std::fs::read_dir(&run_dir) {
+            for e in rd.flatten() {
+                let m = e.metadata().unwrap();
+                println!("  {} ({} bytes)", e.path().display(), m.len());
+            }
+        }
+        println!(
+            "PROOF engine untouched: unload_calls={} unit_stopped={} comfy_polls={}",
+            fake.unload_calls.load(Ordering::SeqCst),
+            fake.stopped.load(Ordering::SeqCst),
+            fake.polls.load(Ordering::SeqCst)
+        );
+
+        assert_eq!(r["status"], "done", "run did not finish: {r}");
+        assert_eq!(r["phase"], "fertig");
+        let out = r["output_path"].as_str().unwrap();
+        assert!(out.ends_with("preview.png"), "output_path points at preview.png: {out}");
+        assert!(std::path::Path::new(out).exists(), "preview.png exists");
+        assert!(run_dir.join("frame_0.png").exists(), "the direction frame was written");
+        assert!(run_dir.join("sheet.png").exists(), "the sprite sheet was written");
+        assert!(run_dir.join("job.json").exists());
+        assert!(run_dir.join("rig.py").exists(), "the rig was embedded, not referenced from the repo");
+        assert!(r["outputs"]["frames"].is_array(), "outputs.frames recorded on the row");
+        assert_eq!(r["outputs"]["sheet"], "sheet.png");
+        // ComfyUI / Strata were never involved
+        assert_eq!(fake.unload_calls.load(Ordering::SeqCst), 0, "no Strata unload");
+        assert!(!fake.stopped.load(Ordering::SeqCst), "the ComfyUI unit was never started/stopped");
+        assert_eq!(fake.polls.load(Ordering::SeqCst), 0, "no ComfyUI /history polling");
+        // keep the scratch dir for inspection (TW_LAB_E2E_DIR); clean only the shared temp default
+        if std::env::var_os("TW_LAB_E2E_DIR").is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
