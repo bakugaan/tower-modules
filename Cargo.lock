@@ -222,7 +222,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -984,8 +984,8 @@ dependencies = [
 
 [[package]]
 name = "tower-core"
-version = "0.8.5"
-source = "git+file:///home/julian/projects/tower-core?tag=v0.8.5#fd73752bcf468fd91bc5f8dc1529e2677f06e4ab"
+version = "0.8.6"
+source = "git+file:///home/julian/projects/tower-core?tag=v0.8.6#091b7386e4d939a69c4c48e152727e11ab06e855"
 dependencies = [
  "anyhow",
  "axum",
