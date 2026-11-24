@@ -3,7 +3,8 @@
 //!
 //! Facts (`dossier_fact`):
 //! - a fact needs a dossier, a key from `dossier_key` (not trashed) and a non-empty value;
-//! - `valid_from` defaults to today; `valid_to` ≥ `valid_from`;
+//! - `valid_from` defaults to today for a current value (an ended one without a start stays open-start);
+//!   `valid_to` ≥ `valid_from`;
 //! - **close-on-replace:** a new current value of a single-value key ends every other current row of the same
 //!   dossier + key with `valid_to` = new `valid_from` − 1 day (never before the old row's own `valid_from`: a
 //!   same-day replacement ends the old row the day it started) — follow-up writes in the same audit batch, so one
@@ -271,7 +272,8 @@ impl WriteHook for DossierRules {
     fn after_insert(&self, tx: &Transaction, ekey: &str, id: i64, values: &Map<String, Value>) -> Result<()> {
         let given = |k: &str| values.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
         match ekey {
-            FACT if given("valid_from").is_empty() => {
+            // an already ended value without a start stays open-start (today would lie after its end)
+            FACT if given("valid_from").is_empty() && given("valid_to").is_empty() => {
                 tx.execute("UPDATE dossier_fact SET valid_from = ? WHERE id = ?", params![today(), id])?;
             }
             DOSSIER if given("slug").is_empty() => {

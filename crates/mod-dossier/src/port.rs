@@ -378,7 +378,7 @@ dossiers:
       iban: [DE00 0000 0000 0000 0000 01, DE00 0000 0000 0000 0000 02]
       phone: 030 000 000
       billing_address:
-        - {value: "Old Str. 1, 10000 Berlin", valid_from: 2020-01-01, valid_to: 2025-12-31}
+        - {value: "Old Str. 1, 10000 Berlin", valid_to: 2025-12-31}
         - {value: "New Str. 2, 10000 Berlin", valid_from: 2026-01-01}
 "#;
 
