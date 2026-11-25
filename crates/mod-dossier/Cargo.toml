@@ -1,0 +1,25 @@
+[package]
+name = "mod-dossier"
+edition.workspace = true
+version.workspace = true
+description = "Shared tower module: dossiers — one master-data page per entity (facts with history, fixed key vocabulary, documents) — one crate, one instance per app (ADR 0027)"
+
+[features]
+# `web` (default, via the app's server) pulls the one page route. The app's MCP binary links this crate for its
+# MCP tools; feature unification still pulls axum in there (accepted cost, as for mod-mail).
+default = ["web"]
+web = ["dep:axum", "tower-core/web"]
+
+[dependencies]
+anyhow.workspace = true
+axum = { workspace = true, optional = true }
+chrono.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+# module contract (ADR 0006 / 0016): the kernel only — never an app crate, never another module crate
+tower-core.workspace = true
+# documents + images (content-addressed store, thumbnails), attached like mod-cases' case_attach
+tower-files.workspace = true

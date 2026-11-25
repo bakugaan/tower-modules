@@ -11,6 +11,7 @@ ADR 0022).
 |---|---|---|
 | `crates/mod-mail` | `mail` | Custom mail queue, Sent Out (send ledger + Resend evidence), Resend transport behind a trait. zwerk = Zeitwerk instance (DE, `zeitwerk`+`support`), TriebWerk = private instance (EN, `quintlabs`) |
 | `crates/mod-repos` | `repos` | The repositories behind the app: sidebar version-badge tooltip + wiki pages `repos` / `repo:<name>` (git history, read-only). Instance = app name/version, repo list, the app's workspace `Cargo.toml` (`include_str!`, pinned tags), root env var, UI language. zwerk (DE, `ZWERK_REPOS_ROOT`), TriebWerk (EN, `TW_REPOS_ROOT`) |
+| `crates/mod-dossier` | `dossier` | One master-data page per entity (ADR 0027): `dossier` + `dossier_fact` (dated values, history not deletion) + `dossier_key` (fixed vocabulary), documents via tower-files, MCP `dossier`/`fact`/`fact_set`/`dossier_attach`, YAML seed import + vault export. zwerk = Zeitwerk instance (DE, Zeitwerk Home + its legal entities), TriebWerk = private instance (EN, everything else) |
 
 ## Rules
 
