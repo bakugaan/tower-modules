@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "mod-dossier"
-version = "0.1.36"
+version = "0.1.40"
 dependencies = [
  "anyhow",
  "axum",
@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "mod-lab"
-version = "0.1.36"
+version = "0.1.40"
 dependencies = [
  "anyhow",
  "axum",
@@ -900,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "mod-mail"
-version = "0.1.36"
+version = "0.1.40"
 dependencies = [
  "anyhow",
  "axum",
@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "mod-repos"
-version = "0.1.36"
+version = "0.1.40"
 dependencies = [
  "anyhow",
  "axum",
@@ -1677,8 +1677,8 @@ dependencies = [
 
 [[package]]
 name = "tower-core"
-version = "0.8.12"
-source = "git+file:///home/julian/projects/tower-core?tag=v0.8.12#c51f4dbc898a78228b3449a695995aaf75761a4f"
+version = "0.8.16"
+source = "git+file:///home/julian/projects/tower-core?tag=v0.8.16#0764c1457ad72155fda0471c6a91d2ae590fff17"
 dependencies = [
  "anyhow",
  "axum",
@@ -1692,8 +1692,8 @@ dependencies = [
 
 [[package]]
 name = "tower-files"
-version = "0.8.12"
-source = "git+file:///home/julian/projects/tower-core?tag=v0.8.12#c51f4dbc898a78228b3449a695995aaf75761a4f"
+version = "0.8.16"
+source = "git+file:///home/julian/projects/tower-core?tag=v0.8.16#0764c1457ad72155fda0471c6a91d2ae590fff17"
 dependencies = [
  "anyhow",
  "chrono",
