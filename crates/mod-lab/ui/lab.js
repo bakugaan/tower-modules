@@ -1093,7 +1093,7 @@
     };
 
     // ── mount ──
-    st.el = h('div', { class: 'lab-overlay' }, head, h('div', { class: 'lab-body' }, left, main, queue));
+    st.el = h('div', { class: 'lab-overlay', 'data-keys-own': '' }, head, h('div', { class: 'lab-body' }, left, main, queue));
     document.body.appendChild(st.el);
     // a page-shaped cockpit sits on the module page (#lab) the shell already pushed — don't touch the hash
     if (!st.upload) { if (reuse) history.replaceState({ zwlab: 1 }, '', '#lab=' + nr); else history.pushState({ zwlab: 1 }, '', '#lab=' + nr); }
