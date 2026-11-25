@@ -24,8 +24,9 @@
     return v ? s.replace(/\{(\w+)\}/g, (_, x) => v[x] ?? '') : s;
   };
 
-  // kernel record-page data: documents strip + the child dossiers as a linked list
-  if (!DOC_ENTITIES.includes('dossier')) DOC_ENTITIES.push('dossier');
+  // kernel record-page data: the documents strip is on by default (kernel ≥ 0.8.19) — facts and keys opt out (the
+  // documents backing a fact hang on its dossier); the child dossiers as a linked list
+  for (const ek of ['dossier_fact', 'dossier_key']) if (!NO_DOCS.includes(ek)) NO_DOCS.push(ek);
   LINKED.dossier = [['dossier', 'parent', dt('children'), ['slug', 'kind', 'facts']]];
 
   // bar buttons: dossiers ↔ facts, facts ↔ keys
