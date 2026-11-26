@@ -32,7 +32,7 @@
   // bar buttons: dossiers ↔ facts, facts ↔ keys
   const jump = (ek, label, title) => h('button', { class: 'btn', 'data-dossier': ek, title, 'data-href': `#e=${ek}`, 'data-title': label, onclick: () => { S.review = false; selectEntity(ek); } }, label);
   function decorate() {
-    const bar = $('#bar'); if (!bar || S.review || S.recWin || bar.querySelector('[data-dossier]')) return;
+    const bar = $('#bar'); if (!bar || S.review || detailWin() || bar.querySelector('[data-dossier]')) return;
     const bs = S.entity === 'dossier' ? [jump('dossier_fact', dt('facts'), dt('facts_t'))]
       : S.entity === 'dossier_fact' ? [jump('dossier', dt('dossiers'), dt('dossiers_t')), jump('dossier_key', dt('keys'), dt('keys_t'))]
       : S.entity === 'dossier_key' ? [jump('dossier_fact', dt('facts'), dt('facts_t'))] : [];
