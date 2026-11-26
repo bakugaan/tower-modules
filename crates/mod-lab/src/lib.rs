@@ -639,7 +639,15 @@ mod web {
             let store = tower_files::Store::new(&h.data);
             let s = join(
                 tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
-                    let st = db.write(|c| Ok(store.put(c, &bytes, fname.as_deref(), None)?))?;
+                    // a 3D model keeps its extension (`put_document` names by file suffix); `put` would
+                    // sniff it as `bin` and the factorize worker could not tell Blender the format
+                    let is_model = fname
+                        .as_deref()
+                        .and_then(|n| n.rsplit_once('.'))
+                        .is_some_and(|(_, e)| crate::worker::is_model_ext(e));
+                    let st = db.write(|c| {
+                        Ok(if is_model { store.put_document(c, &bytes, fname.as_deref())? } else { store.put(c, &bytes, fname.as_deref(), None)? })
+                    })?;
                     Ok(json!({"sha": st.sha, "ext": st.ext}))
                 }),
             )
@@ -807,7 +815,8 @@ mod web {
             assert_eq!(st, StatusCode::OK, "a 48 MB model must upload: {v}");
             let sha = v["sha"].as_str().unwrap_or_default();
             assert_eq!(sha.len(), 64, "a stored sha comes back: {v}");
-            assert!(dir.join("files").join(&sha[..2]).join(format!("{sha}.bin")).exists(), "the bytes are on disk");
+            assert!(dir.join("files").join(&sha[..2]).join(format!("{sha}.glb")).exists(), "the model is stored under its own extension, not .bin");
+            assert_eq!(v["ext"], "glb", "the upload answers the model extension: {v}");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
