@@ -1001,6 +1001,41 @@ pub fn is_model_ext(ext: &str) -> bool {
     MODEL_EXTS.contains(&ext.to_ascii_lowercase().as_str())
 }
 
+#[cfg(test)]
+mod model_ext_tests {
+    use super::*;
+
+    /// A model uploaded before the fix sits in the store as `.bin` — the run still stages it as `.glb`.
+    #[test]
+    fn a_bin_stored_model_is_staged_under_its_model_extension() {
+        let dir = std::env::temp_dir().join(format!("mod-lab-modelext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("blob.bin");
+        std::fs::write(&f, b"glTF\x02\x00\x00\x00rest").unwrap();
+        assert_eq!(model_ext_of(Some("Meshy_texture.GLB"), &f).as_deref(), Some("glb"));
+        assert_eq!(model_ext_of(Some("chair.obj"), &f).as_deref(), Some("obj"));
+        assert_eq!(model_ext_of(None, &f).as_deref(), Some("glb"), "GLB magic without a name");
+        std::fs::write(&f, b"\x89PNG....").unwrap();
+        assert_eq!(model_ext_of(Some("photo.png"), &f), None, "an image stays not-a-model");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The model extension of a stored blob that the kernel recorded as `bin`: the original file name's
+/// suffix when it is a model format, else `glb` when the file starts with the GLB magic `glTF`.
+fn model_ext_of(orig_name: Option<&str>, path: &Path) -> Option<String> {
+    if let Some(e) = orig_name.and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase()) {
+        if is_model_ext(&e) {
+            return Some(e);
+        }
+    }
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path).ok()?.read_exact(&mut magic).ok()?;
+    (&magic == b"glTF").then(|| "glb".to_string())
+}
+
 /// Put the stored source file into the run folder as `zwerk-<sha>.<ext>`: hard link when the store and
 /// the run folder share a filesystem (always, both live under `<data>`), else a copy.
 fn stage_source(db: &Arc<Db>, data: &Path, sha: &str, run_dir: &Path) -> anyhow::Result<PathBuf> {
@@ -1008,7 +1043,16 @@ fn stage_source(db: &Arc<Db>, data: &Path, sha: &str, run_dir: &Path) -> anyhow:
         .read(|c| Ok(c.query_row("SELECT ext FROM files WHERE sha256 = ?", [sha], |r| r.get::<_, String>(0)).optional()?))?
         .ok_or_else(|| anyhow::anyhow!("no files row for sha {}", clip400(sha)))?;
     let src = Store::new(data).original_path(sha, &ext);
-    let dest = run_dir.join(format!("zwerk-{sha}.{ext}"));
+    // the kernel store sniffs only images/PDF, so a model uploaded through `Store::put` sits as `.bin`;
+    // Blender imports by suffix → stage it under the model extension (file name, else GLB magic)
+    let stage_ext = if is_model_ext(&ext) {
+        ext.clone()
+    } else {
+        let orig: Option<String> = db
+            .read(|c| Ok(c.query_row("SELECT orig_name FROM files WHERE sha256 = ?", [sha], |r| r.get::<_, Option<String>>(0)).optional()?.flatten()))?;
+        model_ext_of(orig.as_deref(), &src).unwrap_or(ext.clone())
+    };
+    let dest = run_dir.join(format!("zwerk-{sha}.{stage_ext}"));
     if dest.exists() {
         return Ok(dest);
     }
