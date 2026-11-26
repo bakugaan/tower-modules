@@ -1677,8 +1677,8 @@ dependencies = [
 
 [[package]]
 name = "tower-core"
-version = "0.8.23"
-source = "git+file:///home/julian/projects/tower-core?tag=v0.8.23#efb16c80641773333522c682181b272b8be847c1"
+version = "0.8.24"
+source = "git+file:///home/julian/projects/tower-core?tag=v0.8.24#2274cdfaf78e21d2989a23a0d927b7b43cd2e67e"
 dependencies = [
  "anyhow",
  "axum",
@@ -1692,8 +1692,8 @@ dependencies = [
 
 [[package]]
 name = "tower-files"
-version = "0.8.23"
-source = "git+file:///home/julian/projects/tower-core?tag=v0.8.23#efb16c80641773333522c682181b272b8be847c1"
+version = "0.8.24"
+source = "git+file:///home/julian/projects/tower-core?tag=v0.8.24#2274cdfaf78e21d2989a23a0d927b7b43cd2e67e"
 dependencies = [
  "anyhow",
  "chrono",
