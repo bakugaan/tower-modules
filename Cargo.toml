@@ -32,9 +32,9 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 # blocking HTTPS (rustls) for the Resend transport — one POST per mail, never retried.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
-tower-core = { git = "file:///home/julian/projects/tower-core", tag = "v0.8.21" }
+tower-core = { git = "file:///home/julian/projects/tower-core", tag = "v0.8.22" }
 # file store helper (kernel crate): the module's own pictures live in <data>/lab/runs/... via Store.
-tower-files = { git = "file:///home/julian/projects/tower-core", tag = "v0.8.21" }
+tower-files = { git = "file:///home/julian/projects/tower-core", tag = "v0.8.22" }
 # queue daemon client only (tower-queued admission) — no daemon/axum/sqlite parts.
 tower-queue = { git = "file:///home/julian/projects/tower-core", tag = "v0.8.6", default-features = false, features = ["async"] }
 
