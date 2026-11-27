@@ -298,7 +298,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1144,7 +1144,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1677,8 +1677,8 @@ dependencies = [
 
 [[package]]
 name = "tower-core"
-version = "0.8.28"
-source = "git+file:///home/julian/projects/tower-core?tag=v0.8.28#bb3b9fe611fb0d80df1edcae4be869bfeeb3f166"
+version = "0.8.29"
+source = "git+file:///home/julian/projects/tower-core?tag=v0.8.29#a78663e24f32a4075c39f7fa18cec4aeaa3fc47a"
 dependencies = [
  "anyhow",
  "axum",
@@ -1692,8 +1692,8 @@ dependencies = [
 
 [[package]]
 name = "tower-files"
-version = "0.8.28"
-source = "git+file:///home/julian/projects/tower-core?tag=v0.8.28#bb3b9fe611fb0d80df1edcae4be869bfeeb3f166"
+version = "0.8.29"
+source = "git+file:///home/julian/projects/tower-core?tag=v0.8.29#a78663e24f32a4075c39f7fa18cec4aeaa3fc47a"
 dependencies = [
  "anyhow",
  "chrono",
