@@ -142,7 +142,7 @@ pub fn import(db: &Db, inst: &DossierInstance, actor: &str, text: &str, dry: boo
                     if let Some(n) = d.note_md.as_deref().map(str::trim_end).filter(|s| !s.is_empty()) {
                         v.insert("_note".into(), json!(n));
                     }
-                    write::create_in(&tx, b, actor, DOSSIER, &v)?;
+                    write::create_in(&tx, b, actor, DOSSIER, &v).with_context(|| format!("dossier {}", d.slug))?;
                     created += 1;
                 }
                 Some(id) => {
@@ -163,7 +163,7 @@ pub fn import(db: &Db, inst: &DossierInstance, actor: &str, text: &str, dry: boo
                         }
                     if !ch.is_empty() {
                         let b = new_batch(&tx, &mut batch)?;
-                        write::update_in(&tx, b, actor, DOSSIER, id, None, &ch)?;
+                        write::update_in(&tx, b, actor, DOSSIER, id, None, &ch).with_context(|| format!("dossier {}", d.slug))?;
                         filled += 1;
                     }
                 }
