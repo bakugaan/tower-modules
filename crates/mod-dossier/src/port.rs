@@ -7,7 +7,7 @@
 //! dossiers:
 //!   - slug: art-d-ug                   # required, immutable
 //!     name: ART.D UG (haftungsbeschränkt)
-//!     kind: company                    # person · company · brand · place · device · account · other
+//!     kind: company                    # person · company · brand · place · device · account · animal · other
 //!     parent: zeitwerk-home            # slug (in this file or already in the DB)
 //!     note_md: |                       # the page prose; only written while the page is empty
 //!       …
@@ -16,6 +16,8 @@
 //!       iban: [DE…, DE…]               # … or a list (multi keys)
 //!       billing_address:               # … or a full entry (ended values: valid_to)
 //!         - {value: "Old Str. 1", valid_from: 2020-01-01, valid_to: 2025-12-31, source: "…", verified: …}
+//!     events:                          # dated context (ADR 0031), idempotent on ref
+//!       - {at: 2026-10-09, type: health, title: "…", body: "…", source: "…", ref: "vault:…"}
 //! ```
 //! Idempotent on dossier slug + key + value: a second run writes nothing. One transaction, one audit batch (one
 //! undo). Existing dossiers only get blank fields filled (name/kind/parent/note) — the app is the master.
@@ -56,6 +58,9 @@ pub struct SeedDossier {
     pub note_md: Option<String>,
     #[serde(default)]
     pub facts: BTreeMap<String, serde_yaml::Value>,
+    /// Dated context (ADR 0031): the `dossier_event` tool's args minus `entity`; idempotent on `ref`.
+    #[serde(default)]
+    pub events: Vec<serde_json::Value>,
 }
 
 /// One fact entry after normalising the YAML shapes.
@@ -208,8 +213,30 @@ pub fn import(db: &Db, inst: &DossierInstance, actor: &str, text: &str, dry: boo
                 }
             }
         }
+        // pass 4: events (idempotent on dossier + ref)
+        let (mut events_new, mut events_same) = (0, 0);
+        for d in &seed.dossiers {
+            if d.events.is_empty() {
+                continue;
+            }
+            let id: i64 = tx.query_row("SELECT id FROM dossier WHERE slug = ? AND deleted_at IS NULL", [&d.slug], |r| r.get(0))?;
+            let h = head(&tx, id)?.ok_or_else(|| anyhow!("dossier {} not found", d.slug))?;
+            for ev in &d.events {
+                let mut ev = ev.clone();
+                if ev.get("source").is_none_or(Value::is_null)
+                    && let Some(s) = &seed.source {
+                        ev["source"] = json!(s);
+                    }
+                let (_, dup) = tools::event_in(&tx, inst.lang, actor, &mut batch, &h, &ev).with_context(|| format!("{} event", d.slug))?;
+                if dup {
+                    events_same += 1;
+                } else {
+                    events_new += 1;
+                }
+            }
+        }
         let out = json!({"dossiers": seed.dossiers.len(), "created": created, "filled": filled, "facts_new": facts_new, "facts_unchanged": facts_same,
-                         "facts_refreshed": facts_refreshed, "batch": batch, "dry": dry});
+                         "facts_refreshed": facts_refreshed, "events_new": events_new, "events_unchanged": events_same, "batch": batch, "dry": dry});
         if dry || batch.is_none() {
             drop(tx);
         } else {
@@ -454,5 +481,15 @@ dossiers:
         assert_eq!((r3["written"].clone(), r3["removed"].clone()), (json!(["acme-gmbh"]), json!(["acme-brand.md"])));
         assert!(vault.join("_context/dossier/triebwerk/hand-written.md").exists(), "never removes a file it did not generate");
         assert_eq!(block_id("billing_address", None), "billing-address");
+    }
+
+    #[test]
+    fn import_accepts_animal_and_events_idempotently() {
+        let t = crate::testutil::db();
+        let y = "source: test\ndossiers:\n  - slug: blue\n    name: Blue\n    kind: animal\n    events:\n      - {at: 2026-10-09, type: health, title: Effusion, ref: \"vault:x\"}\n";
+        let r1 = import(&t.db, &DossierInstance::private(), "test", y, false).unwrap();
+        let r2 = import(&t.db, &DossierInstance::private(), "test", y, false).unwrap();
+        assert_eq!(r1["events_new"], json!(1));
+        assert_eq!(r2["events_new"], json!(0));
     }
 }
