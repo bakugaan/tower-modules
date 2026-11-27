@@ -15,9 +15,10 @@
 //!
 //! Dossiers: `slug` is derived from the name when not given (`a-z0-9-`), unique (column constraint) and immutable
 //! after create; `parent` may not form a cycle; the page (`note_md`) may not carry a card number.
+//! Events (`dossier_event`, ADR 0031): `at` defaults to today; title and body obey the no-secrets rule.
 //! Keys: `key` is snake_case and immutable (the export's block ids hang off it); `section` is one of the six.
 
-use crate::{DOSSIER, FACT, KEY, Lang, SECTIONS, today};
+use crate::{DOSSIER, EVENT, FACT, KEY, Lang, SECTIONS, today};
 use anyhow::{Result, bail, ensure};
 use regex::Regex;
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -36,6 +37,7 @@ enum Snap {
     Dossier { id: i64, slug: Option<String> },
     Fact { id: i64, was_current_live: bool, key_row: Option<i64>, dossier_row: Option<i64> },
     Key { id: i64, key: Option<String> },
+    Event { id: i64 },
 }
 
 /// A card-number-like run: 13–19 digits, optionally grouped by single spaces or dashes, not right after a letter.
@@ -205,6 +207,18 @@ impl DossierRules {
         Ok(())
     }
 
+    /// Events (ADR 0031): no secrets in the title or the body, from any writer (UI edits included).
+    fn settle_event(&self, tx: &Transaction, id: i64) -> Result<()> {
+        let (title, note, deleted): (String, String, Option<String>) =
+            tx.query_row("SELECT title, note_md, deleted_at FROM dossier_event WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        if deleted.is_some() {
+            return Ok(());
+        }
+        check_secret(self.lang, "title", &title)?;
+        check_secret(self.lang, "body", &note)?;
+        Ok(())
+    }
+
     fn settle_key(&self, tx: &Transaction, id: i64, old_key: Option<String>) -> Result<()> {
         let lang = self.lang;
         let (key, section, label, deleted): (Option<String>, Option<String>, Option<String>, Option<String>) =
@@ -233,6 +247,7 @@ impl WriteHook for DossierRules {
             FACT => true,
             DOSSIER => changes.contains_key("slug") || changes.contains_key("parent") || changes.contains_key("_note"),
             KEY => changes.contains_key("key") || changes.contains_key("section") || changes.contains_key("label"),
+            EVENT => changes.contains_key("title") || changes.contains_key("_note"),
             _ => false,
         }
     }
@@ -257,6 +272,7 @@ impl WriteHook for DossierRules {
                 let key: Option<String> = tx.query_row("SELECT key FROM dossier_key WHERE id = ?", [id], |r| r.get(0))?;
                 Some(Box::new(Snap::Key { id, key }))
             }
+            EVENT => Some(Box::new(Snap::Event { id })),
             _ => None,
         })
     }
@@ -266,6 +282,7 @@ impl WriteHook for DossierRules {
             Snap::Dossier { id, slug } => self.settle_dossier(tx, id, slug),
             Snap::Fact { id, was_current_live, key_row, dossier_row } => self.settle_fact(tx, batch, actor, id, was_current_live, key_row, dossier_row),
             Snap::Key { id, key } => self.settle_key(tx, id, key),
+            Snap::Event { id } => self.settle_event(tx, id),
         }
     }
 
@@ -275,6 +292,9 @@ impl WriteHook for DossierRules {
             // an already ended value without a start stays open-start (today would lie after its end)
             FACT if given("valid_from").is_empty() && given("valid_to").is_empty() => {
                 tx.execute("UPDATE dossier_fact SET valid_from = ? WHERE id = ?", params![today(), id])?;
+            }
+            EVENT if given("at").is_empty() => {
+                tx.execute("UPDATE dossier_event SET at = ? WHERE id = ?", params![today(), id])?;
             }
             DOSSIER if given("slug").is_empty() => {
                 let base = slugify(&given("name"));

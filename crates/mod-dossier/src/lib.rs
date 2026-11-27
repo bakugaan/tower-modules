@@ -10,7 +10,8 @@
 //! - Entity `dossier_fact` (second entity, ADR 0025 §4): one dated value of one key — `valid_to` empty = current.
 //! - Entity `dossier_key`: the fixed key vocabulary (seeded insert-if-missing; a fact can only use a key from here).
 //! - One WriteHook [`rules::DossierRules`] holds every rule (close-on-replace, unknown key, secrets, slug, cycles).
-//! - MCP ([`tools`]): readers `dossier`, `fact`; writers `fact_set`, `dossier_attach`.
+//! - Entity `dossier_event` (ADR 0031): dated context on a dossier (timeline; facts stay single-truth values).
+//! - MCP ([`tools`]): readers `dossier`, `fact`; writers `fact_set`, `dossier_attach`, `dossier_event`.
 //! - [`port`]: the YAML seed import (`dossier-import`) and the vault export (`dossier-export`).
 
 pub mod port;
@@ -30,13 +31,19 @@ pub const ID: &str = "dossier";
 pub const DOSSIER: &str = "dossier";
 pub const FACT: &str = "dossier_fact";
 pub const KEY: &str = "dossier_key";
+pub const EVENT: &str = "dossier_event";
+/// Event types (Select options, in this order).
+pub const EVENT_TYPES: &[&str] = &["note", "visit", "call", "mail", "health", "purchase", "other"];
 /// Audit actor of the seed import.
 pub const IMPORT_ACTOR: &str = "dossier:import";
 
-pub const MIGRATIONS: &[Migration] = &[Migration { name: "001_init", sql: include_str!("../migrations/001_init.sql") }];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration { name: "001_init", sql: include_str!("../migrations/001_init.sql") },
+    Migration { name: "002_events", sql: include_str!("../migrations/002_events.sql") },
+];
 
 /// Dossier kinds (Select options, in this order).
-pub const KINDS: &[&str] = &["person", "company", "brand", "place", "device", "account", "other"];
+pub const KINDS: &[&str] = &["person", "company", "brand", "place", "device", "account", "animal", "other"];
 /// Sections of the page, in page order: (key, English label, German label).
 pub const SECTIONS: &[(&str, &str, &str)] = &[
     ("legal", "Legal", "Rechtliches"),
@@ -146,7 +153,7 @@ pub fn section_label(lang: Lang, section: &str) -> String {
     SECTIONS.iter().find(|s| s.0 == section).map(|s| lang.t(s.2, s.1).to_string()).unwrap_or_else(|| section.to_string())
 }
 
-/// The three entities, labelled in `lang` (built once per language).
+/// The four entities, labelled in `lang` (built once per language).
 pub fn entities(lang: Lang) -> &'static [Entity] {
     static EN: OnceLock<Vec<Entity>> = OnceLock::new();
     static DE: OnceLock<Vec<Entity>> = OnceLock::new();
@@ -161,6 +168,7 @@ fn build_entities(lang: Lang) -> Vec<Entity> {
     let key_t = Target { key: KEY, table: "dossier_key", title_tpl: "{a}.key" };
     let fact_title = "COALESCE((SELECT k.key FROM dossier_key k WHERE k.id = {a}.key_row) || ': ', '') || {a}.value";
     let fact_t = Target { key: FACT, table: "dossier_fact", title_tpl: fact_title };
+    let event_t = Target { key: EVENT, table: "dossier_event", title_tpl: "{a}.title" };
     let mut section = formula("section", t("Abschnitt", "Section"), Select, "SELECT k.section FROM dossier_key k WHERE k.id = t.key_row");
     section.options_from = Some((KEY, "section"));
     vec![
@@ -183,6 +191,14 @@ fn build_entities(lang: Lang) -> Vec<Entity> {
                     t("Aktuelle Fakten", "Current facts"),
                     Number,
                     "SELECT COUNT(*) FROM dossier_fact f WHERE f.dossier_row = t.id AND f.deleted_at IS NULL AND (f.valid_to IS NULL OR f.valid_to = '')",
+                ),
+                rel_ro("events", t("Ereignisse", "Events"), event_t, "SELECT e.id FROM dossier_event e WHERE e.dossier_row = t.id AND e.deleted_at IS NULL"),
+                formula("last_event", t("Letztes Ereignis", "Last event"), Date, "SELECT MAX(e.at) FROM dossier_event e WHERE e.dossier_row = t.id AND e.deleted_at IS NULL"),
+                formula(
+                    "cover",
+                    t("Bild", "Image"),
+                    Image,
+                    "SELECT f.sha256 || '.' || f.ext FROM documents d JOIN files f ON f.id = d.file_id WHERE d.entity = 'dossier' AND d.row_id = t.id AND d.deleted_at IS NULL AND lower(f.ext) IN ('jpg', 'jpeg', 'png', 'webp') ORDER BY d.position, d.id LIMIT 1",
                 ),
                 col("created", t("Erstellt", "Created"), Created),
                 col("edited", t("Bearbeitet", "Edited"), Edited),
@@ -252,6 +268,30 @@ fn build_entities(lang: Lang) -> Vec<Entity> {
             tool_args: &["key"],
             tip_fields: &[],
         },
+        Entity {
+            key: EVENT,
+            label: t("Ereignisse", "Events"),
+            singular: t("Ereignis", "Event"),
+            table: "dossier_event",
+            title_tpl: "{a}.title",
+            title_field: "title",
+            icon: "🕐",
+            fields: vec![
+                col("title", t("Titel", "Title"), Title),
+                rel_fk("dossier", t("Dossier", "Dossier"), "dossier_row", dossier_t),
+                ic("🕐", col("at", t("Zeitpunkt", "At"), Date)),
+                col("type", t("Art", "Type"), Select),
+                col("source", t("Quelle", "Source"), Text),
+                col("ref", t("Referenz", "Ref"), Text),
+                col("created", t("Erstellt", "Created"), Created),
+                col("edited", t("Bearbeitet", "Edited"), Edited),
+            ],
+            has_images: false,
+            image_table: None,
+            searchable: true,
+            tool_args: &[],
+            tip_fields: &[],
+        },
     ]
 }
 
@@ -264,7 +304,7 @@ pub fn seed(c: &Connection, lang: Lang) -> anyhow::Result<()> {
             params![entity, field, name, color, pos as i64],
         )
     };
-    let kind_colors = ["blue", "green", "purple", "orange", "gray", "yellow", "default"];
+    let kind_colors = ["blue", "green", "purple", "orange", "gray", "yellow", "brown", "default"];
     for (i, k) in KINDS.iter().enumerate() {
         opt(DOSSIER, "kind", k, kind_colors[i], i)?;
     }
@@ -274,6 +314,9 @@ pub fn seed(c: &Connection, lang: Lang) -> anyhow::Result<()> {
     }
     for (i, v) in VALUE_KINDS.iter().enumerate() {
         opt(KEY, "kind", v, "default", i)?;
+    }
+    for (i, ty) in EVENT_TYPES.iter().enumerate() {
+        opt(EVENT, "type", ty, if *ty == "health" { "red" } else { "default" }, i)?;
     }
     let ts = now();
     let mut pos_in: std::collections::HashMap<&str, i64> = Default::default();
@@ -307,6 +350,8 @@ pub fn default_views(lang: Lang) -> Vec<(&'static str, &'static str, &'static st
         (FACT, t("Ungeprüft", "Unverified"), "table", 2, json!({"columns": cols(&["value", "key", "dossier", "source", "verified"]),
             "sorts": [{"field": "verified", "dir": "asc"}], "aggs": {"value": "count"}, "frozen": 1,
             "filter": {"op": "and", "items": [{"field": "current", "cmp": "eq", "value": true}, {"field": "unverified", "cmp": "eq", "value": true}]}})),
+        (DOSSIER, t("Galerie", "Gallery"), "gallery", 2, json!({"columns": cols(&["name", "kind", "last_event"]), "preview": "cover", "card_size": "medium", "sorts": [{"field": "name", "dir": "asc"}]})),
+        (EVENT, t("Zuletzt", "Recent"), "table", 0, json!({"columns": cols(&["at", "title", "dossier", "type", "source"]), "sorts": [{"field": "at", "dir": "desc"}], "aggs": {"title": "count"}, "frozen": 1})),
         (KEY, t("Schlüssel", "Keys"), "table", 0, json!({"columns": cols(&["key", "label", "section", "kind", "multi", "sort"]),
             "sorts": [{"field": "section", "dir": "asc"}, {"field": "sort", "dir": "asc"}], "aggs": {"key": "count"}, "frozen": 1})),
     ]
@@ -440,7 +485,7 @@ mod tests {
         assert_eq!(multi, vec!["iban", "card_last4", "email", "phone", "contract_number"]);
         let m = DossierModule::new(DossierInstance::private());
         let names: Vec<_> = m.mcp_tools().iter().map(|t| t.name).collect();
-        assert_eq!(names, vec!["dossier", "fact", "fact_set", "dossier_attach"]);
+        assert_eq!(names, vec!["dossier", "fact", "fact_set", "dossier_attach", "dossier_event"]);
         for tl in m.mcp_tools() {
             let d = (tl.def)();
             assert_eq!(d["name"], tl.name);
@@ -452,6 +497,6 @@ mod tests {
         assert_eq!(de[0].label, "Dossiers");
         assert_eq!(de[1].field("valid_from").unwrap().label, "Gültig ab");
         assert_eq!(entities(Lang::En)[1].field("valid_from").unwrap().label, "Valid from");
-        assert_eq!(default_views(Lang::De).len(), 6);
+        assert_eq!(default_views(Lang::De).len(), 8);
     }
 }

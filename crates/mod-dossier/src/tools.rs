@@ -9,8 +9,11 @@
 //!   WriteHook (close-on-replace in the same batch). The same value already current → no write (`unchanged`).
 //! - writer `dossier_attach {entity, path, name?, fact_key?}` — tower-files (deduped by content hash), like
 //!   `case_attach`; `fact_key` links the document to that key's current fact (`document` column).
+//! - writer `dossier_event {entity, title, type?, at?, body?, source?, ref?}` (ADR 0031) — dated context, idempotent
+//!   on dossier + `ref`; the page and the `dossier` reader carry the newest 20 events.
 
-use crate::{DOSSIER, DossierInstance, FACT, IMPORT_ACTOR, Lang, SECTIONS, process_instance, section_label};
+use crate::rules::check_secret;
+use crate::{DOSSIER, DossierInstance, EVENT, EVENT_TYPES, FACT, IMPORT_ACTOR, Lang, SECTIONS, process_instance, section_label};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Map, Value, json};
@@ -152,7 +155,70 @@ pub fn dossier(c: &Connection, inst: &DossierInstance, a: &Value) -> Result<Valu
     let ch: Vec<Value> = children(c, h.id)?.into_iter().map(|(id, slug, name)| json!({"slug": slug, "name": name, "id": id})).collect();
     let docs: Vec<Value> = documents(c, h.id)?.into_iter().map(|(id, name, _, _)| json!({"id": id, "name": name})).collect();
     Ok(json!({"id": h.id, "slug": h.slug, "name": h.name, "kind": h.kind, "parent": ref_of(c, h.parent)?, "children": ch,
-              "facts": by_sec, "documents": docs, "note": h.note_md}))
+              "facts": by_sec, "documents": docs, "note": h.note_md, "events": events(c, h.id, 20)?}))
+}
+
+/// The newest `limit` events of a dossier (page + MCP reader).
+pub fn events(c: &Connection, dossier: i64, limit: i64) -> Result<Vec<Value>> {
+    let mut st = c.prepare("SELECT id, at, type, title, source FROM dossier_event WHERE dossier_row = ? AND deleted_at IS NULL ORDER BY at DESC, id DESC LIMIT ?")?;
+    let rows = st.query_map(params![dossier, limit], |r| {
+        Ok(json!({"id": r.get::<_, i64>(0)?, "at": r.get::<_, Option<String>>(1)?, "type": r.get::<_, Option<String>>(2)?,
+            "title": r.get::<_, String>(3)?, "source": r.get::<_, Option<String>>(4)?}))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// One event inside an open transaction (MCP tool + seed import). Idempotent on dossier + ref.
+/// Returns (event id, duplicate).
+pub fn event_in(tx: &Transaction, lang: Lang, actor: &str, batch: &mut Option<i64>, dossier: &DossierHead, a: &Value) -> Result<(i64, bool)> {
+    let s = |k: &str| a[k].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let title = s("title").ok_or_else(|| anyhow!("title (non-empty) required"))?;
+    let ty = s("type").unwrap_or("note");
+    ensure!(EVENT_TYPES.contains(&ty), "type must be one of {}", EVENT_TYPES.join(", "));
+    check_secret(lang, "title", title)?;
+    if let Some(b) = s("body") {
+        check_secret(lang, "body", b)?;
+    }
+    if let Some(r) = s("ref")
+        && let Some(id) = tx
+            .query_row("SELECT id FROM dossier_event WHERE dossier_row = ? AND ref = ? AND deleted_at IS NULL", params![dossier.id, r], |r| r.get::<_, i64>(0))
+            .optional()?
+    {
+        return Ok((id, true));
+    }
+    let mut v = Map::new();
+    v.insert("title".into(), json!(title));
+    v.insert("dossier".into(), json!([dossier.id]));
+    v.insert("type".into(), json!(ty));
+    for k in ["at", "source", "ref"] {
+        if let Some(x) = s(k) {
+            v.insert(k.into(), json!(x));
+        }
+    }
+    if let Some(b) = s("body") {
+        v.insert("_note".into(), json!(b));
+    }
+    let b = match *batch {
+        Some(b) => b,
+        None => *batch.insert(write::new_batch(tx, actor, &format!("dossier event {}", dossier.slug))?),
+    };
+    Ok((write::create_in(tx, b, actor, EVENT, &v)?, false))
+}
+
+/// `dossier_event {entity, title, type?, at?, body?, source?, ref?}`.
+pub fn event(db: &Db, inst: &DossierInstance, actor: &str, a: &Value) -> Result<Value> {
+    db.write(|c| {
+        let tx = c.transaction()?;
+        let h = resolve(&tx, inst.lang, &a["entity"])?;
+        let mut batch = None;
+        let (id, dup) = event_in(&tx, inst.lang, actor, &mut batch, &h, a)?;
+        if dup {
+            drop(tx);
+        } else {
+            tx.commit()?;
+        }
+        Ok(json!({"entity": h.slug, "event": id, "duplicate": dup, "batch": batch}))
+    })
 }
 
 /// The key row: (id, key, label, multi). Unknown/trashed → error naming the vocabulary.
@@ -339,12 +405,12 @@ pub fn page(c: &Connection, inst: &DossierInstance, id: i64, history: bool) -> R
         }
     }
     let docs: Vec<Value> = documents(c, h.id)?.into_iter().map(|(id, name, sha, ext)| json!({"id": id, "name": name, "file": format!("{sha}.{ext}"), "ext": ext})).collect();
-    Ok(json!({"id": h.id, "slug": h.slug, "lang": inst.lang, "sections": secs, "ended": ended, "history": history, "documents": docs}))
+    Ok(json!({"id": h.id, "slug": h.slug, "lang": inst.lang, "sections": secs, "ended": ended, "history": history, "documents": docs, "events": events(c, h.id, 20)?}))
 }
 
 fn def_dossier() -> Value {
     json!({"name": "dossier",
-        "description": "The whole dossier page of one entity (master data): {slug, name, kind, parent, children, facts: {section: {key: value}} (current values; multi keys as lists), documents, note}. `entity` = the slug (e.g. \"quintlabs\") or the row id. Use this before grepping notes for addresses, tax or bank data.",
+        "description": "The whole dossier page of one entity (master data): {slug, name, kind, parent, children, facts: {section: {key: value}} (current values; multi keys as lists), documents, note, events (newest 20 dated context entries)}. `entity` = the slug (e.g. \"quintlabs\") or the row id. Use this before grepping notes for addresses, tax or bank data.",
         "inputSchema": {"type": "object", "properties": {"entity": {"type": ["string", "integer"], "description": "dossier slug or integer row id"}}, "required": ["entity"]}})
 }
 fn def_fact() -> Value {
@@ -379,12 +445,27 @@ fn def_attach() -> Value {
         "required": ["entity", "path"]}})
 }
 
+fn def_event() -> Value {
+    json!({"name": "dossier_event",
+        "description": "Record dated context on a dossier (a person, place, animal, company, account): something that happened — a visit, call, mail, health finding, purchase, or a plain note. Facts stay for values with one current truth (use fact_set); this is the timeline. Idempotent on ref. `entity` is the dossier slug or row id.",
+        "inputSchema": {"type": "object", "properties": {
+            "entity": {"type": ["string", "integer"], "description": "dossier slug (e.g. blue) or row id"},
+            "title": {"type": "string", "description": "one-line summary"},
+            "type": {"type": "string", "enum": EVENT_TYPES, "description": "default note"},
+            "at": {"type": "string", "description": "\"YYYY-MM-DD\" or \"YYYY-MM-DD HH:MM\"; defaults to today"},
+            "body": {"type": "string", "description": "markdown detail (becomes the event's page)"},
+            "source": {"type": "string", "description": "where this comes from (document, mail, conversation)"},
+            "ref": {"type": "string", "description": "stable external id (e.g. vault path, Message-ID); same dossier+ref is stored once"}},
+        "required": ["entity", "title"]}})
+}
+
 pub fn mcp_tools() -> Vec<McpTool> {
     vec![
         McpTool { name: "dossier", writer: false, def: def_dossier, call: |x: &ToolCtx, a: &Value| x.db.read(|c| dossier(c, &process_instance(), a)) },
         McpTool { name: "fact", writer: false, def: def_fact, call: |x: &ToolCtx, a: &Value| x.db.read(|c| fact(c, &process_instance(), a)) },
         McpTool { name: "fact_set", writer: true, def: def_fact_set, call: |x: &ToolCtx, a: &Value| fact_set(x.db, &process_instance(), x.actor, a) },
         McpTool { name: "dossier_attach", writer: true, def: def_attach, call: |x: &ToolCtx, a: &Value| attach(x.db, x.data, &process_instance(), x.actor, a) },
+        McpTool { name: "dossier_event", writer: true, def: def_event, call: |x: &ToolCtx, a: &Value| event(x.db, &process_instance(), x.actor, a) },
     ]
 }
 
@@ -530,5 +611,40 @@ mod tests {
         assert_eq!(n, 1);
         let d = t.db.read(|c| dossier(c, &DossierInstance::private(), &json!({"entity": "art-d-ug"}))).unwrap();
         assert_eq!(d["documents"][0]["name"], "hr-auszug.pdf");
+    }
+
+    fn ev(db: &Db, a: Value) -> Result<Value> {
+        event(db, &DossierInstance::private(), "test", &a)
+    }
+
+    #[test]
+    fn event_is_idempotent_on_ref_and_shows_newest_first_on_page() {
+        let t = testutil::db();
+        let b = mk(&t.db, "Blue", "blue", None);
+        let r1 = ev(&t.db, json!({"entity": "blue", "type": "health", "title": "Pericardial effusion", "at": "2026-10-09", "ref": "vault:blue-1"})).unwrap();
+        assert_eq!(r1["duplicate"], json!(false));
+        let r2 = ev(&t.db, json!({"entity": "blue", "type": "health", "title": "again", "ref": "vault:blue-1"})).unwrap();
+        assert_eq!(r2["duplicate"], json!(true));
+        assert_eq!(r2["event"], r1["event"]);
+        ev(&t.db, json!({"entity": "blue", "title": "Walk at Kladow", "at": "2026-11-01"})).unwrap();
+        let p = t.db.read(|c| page(c, &DossierInstance::private(), b, false)).unwrap();
+        let titles: Vec<&str> = p["events"].as_array().unwrap().iter().map(|e| e["title"].as_str().unwrap()).collect();
+        assert_eq!(titles, ["Walk at Kladow", "Pericardial effusion"]);
+        let d = t.db.read(|c| dossier(c, &DossierInstance::private(), &json!({"entity": "blue"}))).unwrap();
+        assert_eq!(d["events"].as_array().unwrap().len(), 2, "the MCP reader carries the events");
+        let n: i64 = t.db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM audit_log WHERE entity = 'dossier_event'", [], |r| r.get(0))?)).unwrap();
+        assert!(n > 0, "event writes are audited");
+    }
+
+    #[test]
+    fn event_rejects_unknown_type_empty_title_and_secrets() {
+        let t = testutil::db();
+        mk(&t.db, "Blue", "blue", None);
+        let e = ev(&t.db, json!({"entity": "blue", "type": "party", "title": "x"})).unwrap_err().to_string();
+        assert!(e.contains("type must be one of"), "{e}");
+        let e = ev(&t.db, json!({"entity": "blue", "title": "  "})).unwrap_err().to_string();
+        assert!(e.contains("title"), "{e}");
+        let e = ev(&t.db, json!({"entity": "blue", "title": "card 4111 1111 1111 1111"})).unwrap_err().to_string();
+        assert!(e.contains("credentials.md"), "{e}");
     }
 }
