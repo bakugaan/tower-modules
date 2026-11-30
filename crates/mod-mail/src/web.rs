@@ -710,6 +710,7 @@ async fn nl_unsub(State(s): State<St>, Extension(u): Extension<User>, h: HeaderM
 pub fn routes(host: Arc<Host>, inst: Arc<MailInstance>, transport: Arc<dyn Transport>) -> Router {
     let st = St { host, inst, transport };
     start_auto_recheck(&st);
+    start_inbox_sync(&st);
     router(st)
 }
 
@@ -766,6 +767,34 @@ pub fn router(st: St) -> Router {
         .route("/newsletter/unsub", post(nl_unsub))
         .route_layer(axum::middleware::from_fn_with_state(st.clone(), gate))
         .with_state(st)
+}
+
+/// Every 5 min: the read-only IMAP sync into `mail_inbox` (ADR 0035). Only when `MAIL_INBOX_SYNC=1` is set on the
+/// service (TriebWerk's unit; never a dev server), so the mailbox is polled by one instance.
+fn start_inbox_sync(st: &St) {
+    if !crate::inbox::sync_enabled() || tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let st = st.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let s2 = st.clone();
+            match tokio::task::spawn_blocking(move || crate::inbox::sync_live(&s2.host.db, &s2.host.data)).await {
+                Ok(Ok(v)) => {
+                    let added = v["added"].as_u64().unwrap_or(0);
+                    if added > 0 {
+                        tracing::info!("mail: inbox sync added {added}");
+                    }
+                }
+                // the error text never contains the credential (imap::Client scrubs it)
+                Ok(Err(e)) => tracing::warn!("mail: inbox sync failed: {e}"),
+                Err(e) => tracing::warn!("mail: inbox sync panicked: {e}"),
+            }
+        }
+    });
 }
 
 /// Every 60 s: verify the oldest ≤ 25 non-terminal ledger ids. Only when Resend reads are allowed (send flag

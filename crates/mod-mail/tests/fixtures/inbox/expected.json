@@ -1,0 +1,86 @@
+{
+ "01-zeitwerk-forward-apple": {
+  "account": "zeitwerk",
+  "body_len": 17351,
+  "body_prefix": "Lorem ipsum dolor sit amet, Zeile 1 – Grüße & Umlaute äöü\n\n\nLorem ipsum dolor sit amet, Zeile 4 – Grüße & Umlaute äöü\nLorem ipsum dolor sit amet, Zeile 5 – Grüße & Umlaute äöü\n\nLorem ipsum dolor sit a",
+  "is_forward": true,
+  "precheck": {},
+  "real_from": "Kunde Muster <kunde1@example.com>",
+  "real_subject": "Anfrage Musterprodukt",
+  "sender_verdict": "forwarded/own mail: origin unverifiable"
+ },
+ "02-quintlabs-forward-smime": {
+  "account": "quintlabs",
+  "body_len": 4959,
+  "body_prefix": "Anfang der weitergeleiteten Nachricht:\n\nVon: Kunde Muster <kunde2@example.com>\nBetreff: Anfrage Musterprodukt\nDatum: 27. Oktober 2026 um 22:41:14 MEZ\nAn: Kunde Muster <pdrozd@quintlabs.com>\nLorem ipsu",
+  "is_forward": true,
+  "precheck": {
+   "smime.p7s": "forwarded/own mail: origin unverifiable"
+  },
+  "real_from": "Kunde Muster <kunde2@example.com>",
+  "real_subject": "Anfrage Musterprodukt",
+  "sender_verdict": "forwarded/own mail: origin unverifiable"
+ },
+ "03-private-forward-nested-pdf": {
+  "account": "private",
+  "body_len": 609,
+  "body_prefix": "Anfang der weitergeleiteten Nachricht:\n\nVon: Kunde Muster <kunde3@example.com>\nBetreff: Anfrage Musterprodukt\nDatum: 27. Oktober 2026 um 16:44:12 MEZ\nAn: Kunde Muster <signup@philipdrozd.com>\n\nLorem i",
+  "is_forward": true,
+  "precheck": {},
+  "real_from": "Kunde Muster <kunde3@example.com>",
+  "real_subject": "Anfrage Musterprodukt",
+  "sender_verdict": "forwarded/own mail: origin unverifiable"
+ },
+ "04-zeitwerk-direct-redirect": {
+  "account": "zeitwerk",
+  "body_len": 308,
+  "body_prefix": "Lorem ipsum dolor sit amet, Zeile 0 – Grüße & Umlaute äöü\n\n\n\nLorem ipsum dolor sit amet, Zeile 4 – Grüße & Umlaute äöü\n\n\n\nLorem ipsum dolor sit amet, Zeile 8 – Grüße & Umlaute äöü\n\n\n\nLorem ipsum dolor",
+  "is_forward": false,
+  "precheck": {},
+  "real_from": null,
+  "real_subject": null,
+  "sender_verdict": "sender example.com not in attachment_trusted_domains"
+ },
+ "05-quintlabs-redirect-to": {
+  "account": "quintlabs",
+  "body_len": 1182,
+  "body_prefix": "Lorem ipsum dolor sit amet, Zeile 0 – Grüße & Umlaute äöü\n\nLorem ipsum dolor sit amet, Zeile 2 – Grüße & Umlaute äöü\n\nLorem ipsum dolor sit amet, Zeile 4 – Grüße & Umlaute äöü\nLorem ipsum dolor sit am",
+  "is_forward": false,
+  "precheck": {},
+  "real_from": null,
+  "real_subject": null,
+  "sender_verdict": "sender bark.com not in attachment_trusted_domains"
+ },
+ "06-private-html-only": {
+  "account": "private",
+  "body_len": 21801,
+  "body_prefix": "p{margin:0}\n\n\n\n\n\n\n\n\nLorem ipsum dolor sit amet, Zeile 8 – Grüße & Umlaute äöü\n\n\n\n\n\nLorem ipsum dolor sit amet, Zeile 14 – Grüße & Umlaute äöü\n\n\n\n\n\nLorem ipsum dolor sit amet, Zeile 20 – Grüße & Umlaut",
+  "is_forward": false,
+  "precheck": {},
+  "real_from": null,
+  "real_subject": null,
+  "sender_verdict": "sender bolt.eu not in attachment_trusted_domains"
+ },
+ "07-trusted-sender-pdf": {
+  "account": "zeitwerk",
+  "body_len": 2272,
+  "body_prefix": "Lorem ipsum dolor sit amet, Zeile 0 – Grüße & Umlaute äöü\n\nLorem ipsum dolor sit amet, Zeile 2 – Grüße & Umlaute äöü\n\nLorem ipsum dolor sit amet, Zeile 4 – Grüße & Umlaute äöü\n\nLorem ipsum dolor sit a",
+  "is_forward": false,
+  "precheck": {
+   "JUMiNGO-Reklamation-Anleitung.pdf": ""
+  },
+  "real_from": null,
+  "real_subject": null,
+  "sender_verdict": ""
+ },
+ "08-fwd-quoted-block": {
+  "account": "quintlabs",
+  "body_len": 2505,
+  "body_prefix": "Lorem ipsum dolor sit amet, Zeile 1 – Grüße & Umlaute äöü\n\nLorem ipsum dolor sit amet, Zeile 3 – Grüße & Umlaute äöü\n\nLorem ipsum dolor sit amet, Zeile 5 – Grüße & Umlaute äöü\nLorem ipsum dolor sit am",
+  "is_forward": true,
+  "precheck": {},
+  "real_from": null,
+  "real_subject": null,
+  "sender_verdict": "sender example.com not in attachment_trusted_domains"
+ }
+}

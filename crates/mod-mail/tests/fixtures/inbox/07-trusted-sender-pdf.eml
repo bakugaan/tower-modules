@@ -1,0 +1,418 @@
+X-Envelope-To: <support@zeitwerk-home.de>
+Authentication-Results: strato.com; dmarc=pass (p=NONE sp=NONE)
+ header.from="jumingo.com"; dkim=pass header.d="jumingo.com" header.s="s1";
+ spf=pass smtp.mailfrom="jumingo.com"
+From: Support <support@jumingo.com>
+To: Philip Drozd <philip@zeitwerk-home.de>
+Cc: Kunde Muster <kunde5@example.com>
+Subject: Schaden - JUMiNGO A-0000000XXX / Sendungsnr. 000
+Date: Thu, 19 Nov 2026 08:12:09 +0000
+Message-ID: <fixture-07-trusted-sender-pdf@example.com>
+In-Reply-To: <parent-07-trusted-sender-pdf@example.com>
+References: <root-07-trusted-sender-pdf@example.com>
+ <parent-07-trusted-sender-pdf@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b11682118-960336"
+
+--b11682118-960336
+Content-Type: multipart/alternative; boundary="b34020872-960496"
+
+--b34020872-960496
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+Lorem ipsum dolor sit amet, Zeile 0 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 2 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 4 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 6 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 8 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 10 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 12 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 14 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 16 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 18 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 20 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 22 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+Lorem ipsum dolor sit amet, Zeile 23 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+Lorem ipsum dolor sit amet, Zeile 24 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+Lorem ipsum dolor sit amet, Zeile 25 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 27 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 29 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 31 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 33 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 35 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 37 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 39 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 41 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 43 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 45 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 47 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+Lorem ipsum dolor sit amet, Zeile 48 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 50 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 52 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+Lorem ipsum dolor sit amet, Zeile 53 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 55 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+Lorem ipsum dolor sit amet, Zeile 56 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+Lorem ipsum dolor sit amet, Zeile 57 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 59 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+Lorem ipsum dolor sit amet, Zeile 60 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 62 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+Lorem ipsum dolor sit amet, Zeile 63 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+
+
+
+
+
+
+
+
+Lorem ipsum dolor sit amet, Zeile 73 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+--b34020872-960496
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<html><head><style>p{margin:0}</style></head><body>
+<br>
+<br>
+<br>
+<p>Lorem ipsum dolor sit amet, Zeile 3 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 4 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 5 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 6 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 7 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 8 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 9 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 10 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 11 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 12 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 13 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 14 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 15 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 16 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 17 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 18 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 19 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 20 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 21 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 22 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 23 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 24 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 25 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 26 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 27 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 28 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 29 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 30 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 31 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 32 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 33 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 34 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 35 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 36 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 37 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 38 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 39 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 40 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 41 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 42 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 43 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 44 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 45 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 46 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 47 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 48 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 49 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 50 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 51 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 52 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 53 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 54 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 55 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 56 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 57 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 58 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<p>Lorem ipsum dolor sit amet, Zeile 73 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 74 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<p>Lorem ipsum dolor sit amet, Zeile 85 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 86 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<p>Lorem ipsum dolor sit amet, Zeile 96 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 97 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 98 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 99 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 100 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 101 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<p>Lorem ipsum dolor sit amet, Zeile 108 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 109 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 110 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 111 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 112 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 113 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 114 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 115 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 116 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 117 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 118 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<br>
+<p>Lorem ipsum dolor sit amet, Zeile 120 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 121 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<br>
+<br>
+<br>
+<p>Lorem ipsum dolor sit amet, Zeile 125 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<p>Lorem ipsum dolor sit amet, Zeile 141 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 142 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 143 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 144 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<p>Lorem ipsum dolor sit amet, Zeile 151 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 152 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 153 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<p>Lorem ipsum dolor sit amet, Zeile 154 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<p>Lorem ipsum dolor sit amet, Zeile 166 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<br>
+<br>
+<br>
+<br>
+</body></html>
+
+--b34020872-960496--
+
+--b11682118-960336
+Content-Type: application/pdf
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="JUMiNGO-Reklamation-Anleitung.pdf"
+MIME-Version: 1.0
+
+JVBERi0xLjQKMSAwIG9iaiA8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4gZW5kb2Jq
+CjIgMCBvYmogPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFtdIC9Db3VudCAwID4+IGVuZG9iagp0cmFp
+bGVyIDw8IC9Sb290IDEgMCBSID4+CiUlRU9GCg==
+
+--b11682118-960336--
