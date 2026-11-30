@@ -22,7 +22,7 @@ const MAIL_T = {
     'f.last': 'letzter Lauf {at}: {sent} gesendet · {failed} fehlgeschlagen · {unknown} unklar · {skipped} übersprungen · {queued} noch offen',
     'f.never': 'noch kein Lauf', 'f.tpl': 'Mailtext', 'f.tpl_hint': 'Erste Zeile ist der Betreff. Platzhalter: {first_name} {last_name} {discount_link} {review_link} {logo}; [[review]]…[[/review]] fällt ohne Bewertungslink weg. Speichern behält die vorige Fassung.',
     'f.tpl_save': 'Vorlage speichern', 'f.preview': 'Vorschau', 'f.variant': 'Vorlage',
-    'n.intro': 'Newsletter: Abonnenten aus dem Mailchimp-Export, Entwurf per Schreiber, Betreff + Text, Prüfen, dann echtes Senden über Resend — eine Mail pro Adresse, jede als Zeile unter „Gesendet“.',
+    'n.intro': 'Newsletter: Empfänger aus der Kundenliste (oder dem Mailchimp-Export, wenn keine hinterlegt ist), Entwurf per Schreiber, Betreff + Text, Prüfen, dann echtes Senden über Resend — eine Mail pro Adresse, jede als Zeile unter „Gesendet“.',
     'n.subs': 'Abonnenten', 'n.none': 'Für diese Instanz ist keine Empfängerliste hinterlegt — die Liste ist leer.', 'n.samples': 'Beispiel-Empfänger',
     'n.brief': '1 · Briefing', 'n.process': 'Verarbeiten', 'n.no_writer': 'Kein Schreiber konfiguriert.', 'n.writing': 'Schreiber läuft … (bis zu 15 min)',
     'n.editor': '2 · Betreff + Text', 'n.subject': 'Betreff', 'n.chars': '{n} Zeichen', 'n.save': 'Als Vorlage speichern', 'n.saved': 'Vorlage gespeichert', 'n.preview': '3 · Vorschau (mit Signatur und Abmelde-Hinweis)',
@@ -32,7 +32,7 @@ const MAIL_T = {
     'n.confirm_ok': 'Jetzt senden', 'n.nothing': 'Alle Empfänger haben diesen Newsletter schon.', 'n.started': 'Senden gestartet ({n})', 'n.running': 'Sendet … {sent} gesendet', 'n.stopping': 'Stoppt vor der nächsten Mail …',
     'n.done': 'Fertig: {sent} gesendet, {failed} fehlgeschlagen, {skipped} übersprungen{more}', 'n.stop': 'Stopp',
     'n.open_rate': '5 · Kampagnen und Öffnungsrate', 'n.history': '{n} Kampagnen', 'n.rate': 'Öffnungsrate {pct} % ({opened} von {sent}, laut Resend-Ereignissen)', 'n.tpl_dot': 'Vorlage gespeichert', 'n.tpl_none': 'keine Vorlage',
-    'n.unsub': '6 · Abmeldungen', 'n.unsub_hint': '„Abmelden“-Antworten hier eintragen — diese Adressen bekommen nie wieder einen Newsletter.', 'n.unsub_add': 'Abmelden', 'n.unsub_rm': 'entfernen', 'n.unsub_none': 'Keine lokalen Abmeldungen.',
+    'n.unsub': '6 · Abmeldungen', 'n.unsub_hint': '„Abmelden“-Antworten hier eintragen — diese Adressen bekommen nie wieder einen Newsletter.', 'n.unsub_host': 'Ein bekannter Kunde wird dabei auf „Abgemeldet“ gesetzt; eine unbekannte Adresse kommt in die lokale Sperrliste.', 'n.source': 'Quelle: {s}', 'n.unsub_done_host': '{e}: Kunde abgemeldet', 'n.unsub_add': 'Abmelden', 'n.unsub_rm': 'entfernen', 'n.unsub_none': 'Keine lokalen Abmeldungen.',
     'n.h_when': 'Gestartet', 'n.h_subject': 'Betreff', 'n.h_state': 'Status', 'n.h_sent': 'Gesendet', 'n.h_failed': 'Fehler', 'n.h_opens': 'Öffnungen',
     'c.intro': 'Eigene Mails: JSON-Datei ablegen (oder einfügen) — die Mails landen in einer Warteschlange, die du prüfst, ansiehst und von Hand sendest. Importieren sendet nie etwas. Automationen nutzen dieselbe Schlange über POST /api/m/mail/custom/import oder das MCP-Werkzeug mail_draft.',
     'c.drop': 'JSON-Datei hier ablegen', 'c.or': 'oder', 'c.pick': 'Datei wählen …', 'c.paste': '… oder JSON einfügen:',
@@ -84,7 +84,7 @@ const MAIL_T = {
     'f.last': 'last run {at}: {sent} sent · {failed} failed · {unknown} unknown · {skipped} skipped · {queued} still queued',
     'f.never': 'no run yet', 'f.tpl': 'Mail text', 'f.tpl_hint': 'First line is the subject. Placeholders: {first_name} {last_name} {discount_link} {review_link} {logo}; [[review]]…[[/review]] is dropped without a review link. Saving keeps the previous version.',
     'f.tpl_save': 'Save template', 'f.preview': 'Preview', 'f.variant': 'Template',
-    'n.intro': 'Newsletter: subscribers from the Mailchimp export, draft by the writer, subject + text, check, then a real send through Resend — one mail per address, each one a row under “Sent Out”.',
+    'n.intro': 'Newsletter: recipients from the host contact list (or the Mailchimp export when there is none), draft by the writer, subject + text, check, then a real send through Resend — one mail per address, each one a row under “Sent Out”.',
     'n.subs': 'Subscribers', 'n.none': 'No recipient list is configured for this instance — the list is empty.', 'n.samples': 'Sample recipients',
     'n.brief': '1 · Brief', 'n.process': 'Process', 'n.no_writer': 'No writer configured.', 'n.writing': 'Writer running … (up to 15 min)',
     'n.editor': '2 · Subject + text', 'n.subject': 'Subject', 'n.chars': '{n} chars', 'n.save': 'Save as template', 'n.saved': 'Template saved', 'n.preview': '3 · Preview (with signature and opt-out note)',
@@ -94,7 +94,7 @@ const MAIL_T = {
     'n.confirm_ok': 'Send now', 'n.nothing': 'Every recipient already got this newsletter.', 'n.started': 'Send started ({n})', 'n.running': 'Sending … {sent} sent', 'n.stopping': 'Stopping before the next mail …',
     'n.done': 'Done: {sent} sent, {failed} failed, {skipped} skipped{more}', 'n.stop': 'Stop',
     'n.open_rate': '5 · Campaigns and open rate', 'n.history': '{n} campaigns', 'n.rate': 'Open rate {pct} % ({opened} of {sent}, from Resend events)', 'n.tpl_dot': 'template saved', 'n.tpl_none': 'no template',
-    'n.unsub': '6 · Opt-outs', 'n.unsub_hint': 'Enter “unsubscribe” replies here — these addresses never get a newsletter again.', 'n.unsub_add': 'Opt out', 'n.unsub_rm': 'remove', 'n.unsub_none': 'No local opt-outs.',
+    'n.unsub': '6 · Opt-outs', 'n.unsub_hint': 'Enter “unsubscribe” replies here — these addresses never get a newsletter again.', 'n.unsub_host': 'A known contact is marked unsubscribed in the host list; an unknown address goes to the local block list.', 'n.source': 'Source: {s}', 'n.unsub_done_host': '{e}: contact unsubscribed', 'n.unsub_add': 'Opt out', 'n.unsub_rm': 'remove', 'n.unsub_none': 'No local opt-outs.',
     'n.h_when': 'Started', 'n.h_subject': 'Subject', 'n.h_state': 'State', 'n.h_sent': 'Sent', 'n.h_failed': 'Failed', 'n.h_opens': 'Opens',
     'c.intro': 'Custom — bring your own mails. Drop a JSON file (or paste it) and the mails land in a queue you review, preview and send by hand. Importing never sends anything. Automations use the same queue through POST /api/m/mail/custom/import or the MCP tool mail_draft.',
     'c.drop': 'Drop a JSON file here', 'c.or': 'or', 'c.pick': 'Choose file…', 'c.paste': '…or paste JSON:',
@@ -557,6 +557,7 @@ async function mlNewsletter(sc) {
   const chips = h('div', {});
   if (!subs.configured) chips.append(h('div', { class: 'empty-state' }, mt('n.none')));
   else {
+    if (subs.host && subs.source) chips.append(mlRow(mlHint(mt('n.source', { s: subs.source }))));
     chips.append(mlRow(...Object.entries(subs.counts || {}).map(([k, v]) => h('span', { class: 'chip' }, `${k} `, h('b', {}, String(v))))));
     chips.append(mlRow(h('b', {}, mt('n.list', { n: rl.count })), mlHint(mt('n.excl', { opted: ex.opted_out || 0, blocked: ex.blocked || 0, dup: ex.duplicate || 0, inv: ex.invalid || 0 }))));
     if ((subs.samples || []).length) chips.append(h('details', { style: 'margin:4px 0 10px' }, h('summary', { style: 'cursor:pointer' }, mt('n.samples')),
@@ -644,7 +645,8 @@ async function mlNewsletter(sc) {
       mlTd(k.state), mlTd(`${k.sent} / ${k.recipients}`), mlTd(String(k.failed + k.unknown)), mlTd(String(k.opens))))) : mlHint(mt('n.history', { n: 0 }));
   const unEmail = h('input', { class: 'inp', type: 'email', placeholder: 'name@example.com', style: 'max-width:260px' });
   const unsub = async (email, remove) => {
-    const r = await api(`${MAIL_API}/newsletter/unsub`, { body: { email, remove } }).catch(fail); if (r) mlOpen('newsletter');
+    const r = await api(`${MAIL_API}/newsletter/unsub`, { body: { email, remove } }).catch(fail); if (!r) return;
+    if (r.host) toast(mt('n.unsub_done_host', { e: r.email })); mlOpen('newsletter');
   };
   const unList = (d.unsubs || []).length ? h('ul', { style: 'margin:6px 0' }, d.unsubs.map(u => h('li', {}, `${u.email} `, mlHint(String(u.created_at || '').slice(0, 10)), ' ',
     h('button', { class: 'btn sm', onclick: () => unsub(u.email, true) }, mt('n.unsub_rm'))))) : mlHint(mt('n.unsub_none'));
@@ -655,6 +657,6 @@ async function mlNewsletter(sc) {
     mlH(mt('n.send')), off ? h('p', { style: 'color:var(--warn);margin:8px 0' }, mt('c.send_off', { env: ML.cfg.send_env })) : null,
     mlRow(ids.length > 1 ? ident : null, testTo, test), mlRow(send, mlHint(`→ ${rl.count}`), status),
     mlH(mt('n.open_rate')), h('p', {}, h('b', {}, mt('n.rate', { pct: d.open_rate_pct || 0, opened: d.opened_total || 0, sent: d.sent_total || 0 }))), camp,
-    mlH(mt('n.unsub')), mlP(mt('n.unsub_hint')), mlRow(unEmail, h('button', { class: 'btn', onclick: () => { if (mlValid(unEmail.value)) unsub(unEmail.value.trim(), false); else toast(mt('c.bad_to'), 'warn'); } }, mt('n.unsub_add'))), unList);
+    mlH(mt('n.unsub')), mlP(mt('n.unsub_hint')), subs.host ? mlP(mt('n.unsub_host')) : null, mlRow(unEmail, h('button', { class: 'btn', onclick: () => { if (mlValid(unEmail.value)) unsub(unEmail.value.trim(), false); else toast(mt('c.bad_to'), 'warn'); } }, mt('n.unsub_add'))), unList);
   pollWriter(); watch(true);
 }

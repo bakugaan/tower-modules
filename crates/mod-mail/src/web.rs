@@ -702,7 +702,7 @@ async fn nl_unsub(State(s): State<St>, Extension(u): Extension<User>, h: HeaderM
     let remove = data["remove"].as_bool().unwrap_or(false);
     let note = data["note"].as_str().map(str::to_string);
     let st = s.clone();
-    blocking(move || st.host.db.write(|c| newsletter::unsub_set(c, &email, remove, &u.name, note.as_deref()))).await.map(Json)
+    blocking(move || newsletter::unsubscribe(&st.host.db, &st.inst, &email, remove, &u.name, note.as_deref())).await.map(Json)
 }
 
 /// The router (relative paths; the kernel nests it at `/api/m/mail`). Starts the auto-recheck task when a

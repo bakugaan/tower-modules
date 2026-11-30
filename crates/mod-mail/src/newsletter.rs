@@ -217,10 +217,23 @@ pub fn history(c: &Connection) -> Result<Value> {
     Ok(json!({"history_count": count, "recent": recent, "last_send": recent.first(), "open_rate_pct": rate, "sent_total": sent, "opened_total": opened, "legacy_log": legacy}))
 }
 
+/// The subscriber panel of a host list (ADR 0034): same shape as [`subscribers`], counts from the host.
+pub fn host_subscribers(c: &Connection, src: &dyn crate::NewsletterSource) -> Result<Value> {
+    let all = src.recipients(c)?;
+    let counts: serde_json::Map<String, Value> = src.counts(c)?.into_iter().map(|(k, n)| (k, json!(n))).collect();
+    let total: i64 = counts.values().filter_map(Value::as_i64).sum();
+    let samples: Vec<Value> = all.iter().take(SAMPLE_N).map(|r| json!({"name": r.name, "email": r.email})).collect();
+    Ok(json!({"configured": true, "host": true, "dir": null, "source": src.label(), "counts": counts, "subscribed": all.len(), "total": total,
+              "missing": [], "files": {}, "samples": samples, "sample_size": SAMPLE_N}))
+}
+
 /// The page payload: subscribers + recipient list + saved template + campaigns + run + writer state.
 pub fn overview(c: &Connection, inst: &MailInstance, data: &Path) -> Result<Value> {
     let mut v = history(c)?;
-    v["subscribers"] = subscribers(inst.newsletter.subscriber_source.as_deref());
+    v["subscribers"] = match &inst.newsletter_source {
+        Some(src) => host_subscribers(c, src.as_ref())?,
+        None => subscribers(inst.newsletter.subscriber_source.as_deref()),
+    };
     let rl = recipients(c, inst)?;
     v["recipients"] = json!({"count": rl.list.len(), "excluded": rl.excluded});
     v["unsubs"] = json!(unsub_list(c)?);
@@ -242,22 +255,24 @@ pub const MAX_RECIPIENTS: usize = 5_000;
 /// Mailchimp statuses whose addresses are never mailed, even when also listed as `subscribed`.
 pub const BLOCK_STATUSES: &[&str] = &["unsubscribed", "cleaned"];
 
-/// The recipient list of the moment: the `subscribed` export, lower-cased + de-duplicated + valid only, minus
-/// local opt-outs and every address of the `unsubscribed`/`cleaned` exports. Sorted (stable digest).
+/// The recipient list of the moment, lower-cased + de-duplicated + valid only, minus local opt-outs. Source: the host's
+/// [`crate::NewsletterSource`] when the instance has one (ADR 0034), else the `subscribed` export minus every address of
+/// the `unsubscribed`/`cleaned` exports. Sorted (stable digest).
 pub struct RecipientList {
     pub list: Vec<(String, String)>,
     pub excluded: Value,
 }
 
 pub fn recipients(c: &Connection, inst: &MailInstance) -> Result<RecipientList> {
-    let Some(dir) = inst.newsletter.subscriber_source.as_deref() else {
-        return Ok(RecipientList { list: vec![], excluded: json!({"invalid": 0, "duplicate": 0, "opted_out": 0, "blocked": 0}) });
+    let (rows, blocked): (Vec<(String, String)>, std::collections::HashSet<String>) = match (&inst.newsletter_source, inst.newsletter.subscriber_source.as_deref()) {
+        (Some(src), _) => (src.recipients(c)?.into_iter().map(|r| (r.email, r.name)).collect(), Default::default()),
+        (None, Some(dir)) => (export_rows(dir, "subscribed"), BLOCK_STATUSES.iter().flat_map(|s| export_rows(dir, s)).map(|(e, _)| e.to_lowercase()).collect()),
+        (None, None) => return Ok(RecipientList { list: vec![], excluded: json!({"invalid": 0, "duplicate": 0, "opted_out": 0, "blocked": 0}) }),
     };
     let unsub: std::collections::HashSet<String> = unsub_list(c)?.into_iter().map(|u| u["email"].as_str().unwrap_or("").to_string()).collect();
-    let blocked: std::collections::HashSet<String> = BLOCK_STATUSES.iter().flat_map(|s| export_rows(dir, s)).map(|(e, _)| e.to_lowercase()).collect();
     let (mut invalid, mut dup, mut opted, mut blk) = (0, 0, 0, 0);
     let mut seen = std::collections::BTreeMap::new();
-    for (email, name) in export_rows(dir, "subscribed") {
+    for (email, name) in rows {
         let e = email.trim().to_lowercase();
         if !crate::render::valid_addr(&e) {
             invalid += 1;
@@ -293,6 +308,23 @@ pub fn unsub_set(c: &Connection, email: &str, remove: bool, actor: &str, note: O
         c.execute("INSERT OR IGNORE INTO mail_nl_unsub (email, created_at, created_by, note) VALUES (?1, ?2, ?3, ?4)", params![e, now(), actor, note])?
     };
     Ok(json!({"ok": true, "email": e, "changed": n > 0}))
+}
+
+/// The tab's "Abmelden" (ADR 0034): with a host list the opt-out goes to the host (zwerk: the Kunde becomes
+/// `Abgemeldet`, audited); an address the host does not know — or an instance without a host list — gets a local
+/// `mail_nl_unsub` row instead, so it is blocked either way. `remove` only drops a local opt-out.
+pub fn unsubscribe(db: &Db, inst: &MailInstance, email: &str, remove: bool, actor: &str, note: Option<&str>) -> Result<Value> {
+    let e = email.trim().to_lowercase();
+    anyhow::ensure!(crate::render::valid_addr(&e), "invalid address: {email:?}");
+    if !remove && let Some(src) = &inst.newsletter_source {
+        let n = src.unsubscribe(db, &e, actor)?;
+        if n > 0 {
+            return Ok(json!({"ok": true, "email": e, "changed": true, "host": n}));
+        }
+    }
+    let mut v = db.write(|c| unsub_set(c, &e, remove, actor, note))?;
+    v["host"] = json!(0);
+    Ok(v)
 }
 
 /// One newsletter as the operator wrote it.
@@ -717,6 +749,7 @@ pub fn preview(c: &Connection, inst: &MailInstance, d: &Draft) -> Result<Value> 
 mod tests {
     use super::*;
     use crate::testutil;
+    use std::sync::Arc;
 
     #[test]
     fn csv_reader_and_counts_from_an_export_folder() {
@@ -810,6 +843,73 @@ mod tests {
         assert_eq!((h["history_count"].as_i64(), h["sent_total"].as_i64()), (Some(2), Some(3)));
         let so: i64 = t.db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM mail_send WHERE kind = 'newsletter' AND status = 'sent'", [], |r| r.get(0))?)).unwrap();
         assert_eq!(so, 3, "every newsletter mail is a Sent Out row");
+    }
+
+    /// A host list (ADR 0034): two mailable contacts (one duplicated, one invalid) + an unsubscribe that knows `bob`.
+    struct Host {
+        unsubbed: std::sync::Mutex<Vec<(String, String)>>,
+    }
+    impl crate::NewsletterSource for Host {
+        fn recipients(&self, _c: &Connection) -> Result<Vec<crate::NewsletterRecipient>> {
+            let gone = self.unsubbed.lock().unwrap().iter().map(|x| x.0.clone()).collect::<Vec<_>>();
+            Ok([("Anna@X.de", "Anna"), ("anna@x.de", ""), ("bob@y.de", "Bob"), ("kaputt", "")]
+                .into_iter()
+                .filter(|(e, _)| !gone.contains(&e.to_lowercase()))
+                .map(|(e, n)| crate::NewsletterRecipient { email: e.into(), name: n.into() })
+                .collect())
+        }
+        fn unsubscribe(&self, _db: &Db, email: &str, actor: &str) -> Result<usize> {
+            if email != "bob@y.de" {
+                return Ok(0);
+            }
+            self.unsubbed.lock().unwrap().push((email.into(), actor.into()));
+            Ok(1)
+        }
+        fn counts(&self, _c: &Connection) -> Result<Vec<(String, i64)>> {
+            Ok(vec![("Abonniert".into(), 2), ("Abgemeldet".into(), 1)])
+        }
+        fn label(&self) -> String {
+            "Kunden".into()
+        }
+    }
+
+    #[test]
+    fn host_source_replaces_the_csv_and_takes_the_unsubscribe() {
+        let t = testutil::db();
+        let host = Arc::new(Host { unsubbed: Default::default() });
+        let mut inst = crate::send::tests::live().with_newsletter_source(host.clone());
+        // a CSV folder is configured too: the host list wins, the CSV is never read
+        inst.newsletter.subscriber_source = Some(list_dir(&t));
+        let rl = t.db.read(|c| recipients(c, &inst)).unwrap();
+        assert_eq!(rl.list, vec![("anna@x.de".to_string(), "Anna".to_string()), ("bob@y.de".to_string(), "Bob".to_string())]);
+        assert_eq!(rl.excluded, json!({"invalid": 1, "duplicate": 1, "opted_out": 0, "blocked": 0}));
+        let ov = t.db.read(|c| overview(c, &inst, &t.dir)).unwrap();
+        assert_eq!((ov["subscribers"]["host"].as_bool(), ov["subscribers"]["subscribed"].as_i64(), ov["recipients"]["count"].as_i64()), (Some(true), Some(4), Some(2)), "raw host rows vs. the cleaned list");
+        assert_eq!(ov["subscribers"]["counts"], json!({"Abonniert": 2, "Abgemeldet": 1}));
+        // Abmelden of a known contact goes to the host, not to the local list
+        let r = unsubscribe(&t.db, &inst, " Bob@Y.de ", false, "philip", None).unwrap();
+        assert_eq!((r["host"].as_i64(), r["changed"].as_bool()), (Some(1), Some(true)));
+        assert_eq!(host.unsubbed.lock().unwrap().clone(), vec![("bob@y.de".to_string(), "philip".to_string())]);
+        assert!(t.db.read(unsub_list).unwrap().is_empty());
+        // an address the host does not know is blocked locally — and a local opt-out also removes a host recipient
+        let r = unsubscribe(&t.db, &inst, "anna@x.de", false, "philip", Some("Antwort")).unwrap();
+        assert_eq!((r["host"].as_i64(), r["changed"].as_bool()), (Some(0), Some(true)));
+        let rl = t.db.read(|c| recipients(c, &inst)).unwrap();
+        assert!(rl.list.is_empty(), "{:?}", rl.list);
+        assert_eq!(rl.excluded["opted_out"].as_i64(), Some(2), "both anna rows (the duplicate too) are opted out");
+        // a campaign over a host list mails only host recipients
+        unsubscribe(&t.db, &inst, "anna@x.de", true, "philip", None).unwrap();
+        let f = crate::transport::FakeTransport::new();
+        let d = draft();
+        let ck = t.db.read(|c| check(c, &inst, &d)).unwrap();
+        let r = run_campaign(&t.db, &inst, &f, &d, ck["digest"].as_str().unwrap(), "philip", Duration::ZERO).unwrap();
+        assert_eq!(r["sent"].as_i64(), Some(1));
+        assert_eq!(f.sent.lock().unwrap()[0].to, "anna@x.de");
+        // an instance without a host list keeps the old local behaviour
+        let plain = crate::send::tests::live();
+        let r = unsubscribe(&t.db, &plain, "carl@w.de", false, "philip", None).unwrap();
+        assert_eq!(r["host"].as_i64(), Some(0));
+        assert_eq!(t.db.read(unsub_list).unwrap().len(), 1);
     }
 
     #[test]
