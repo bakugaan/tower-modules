@@ -27,7 +27,7 @@ fn obj(props: Value, required: &[&str]) -> Value {
 }
 
 fn def_draft() -> Value {
-    json!({"name": "mail_draft", "description": "Import one or more mails into the Custom queue (NEVER sends). Payload {template?, mails:[{id?, to, cc?, bcc?, name?, subject?, body?, template?, placeholders?, identity?, ref?, attachments?, in_reply_to?, references?, quote_text?, quote_attribution?}]}. Re-importing an id updates a ready/error row, never a sent one. Returns per-row state (ready/error) and errors.",
+    json!({"name": "mail_draft", "description": "Import one or more mails into the Custom queue (NEVER sends). Payload {template?, mails:[{id?, to, cc?, bcc?, name?, subject?, body?, template?, placeholders?, identity?, ref?, attachments?, in_reply_to?, references?, quote_text?, quote_attribution?}]}. Without `template` (row or batch) the identity's default template is used. `subject`/`body` fill the template's {subject}/{body} slots when it has them (so the signature comes from the template), else they override it; never set them in placeholders as well. A body that repeats the template's signature block (2+ consecutive signature lines) or contains {logo} lands in error — end the body at the sign-off. Re-importing an id updates a ready/error row, never a sent one. Returns per-row state (ready/error) and errors.",
            "inputSchema": obj(json!({"template": {"type": "string"}, "mails": {"type": "array", "items": {"type": "object"}}}), &["mails"])})
 }
 fn def_preview() -> Value {

@@ -315,6 +315,11 @@ pub fn import_payload(inst: &MailInstance, payload: &Value, template_default: Op
         };
         let subject = clean_text(&g("subject"), MAX_SUBJECT, "subject", &mut errs);
         let body = clean_text(&g("body"), MAX_BODY, "body", &mut errs);
+        for (k, v) in [("subject", &subject), ("body", &body)] {
+            if v.is_some() && placeholders.contains_key(k) {
+                errs.push(format!("set subject/body once: {k} is given top-level and in placeholders"));
+            }
+        }
         let r#ref = clean_text(&g("ref"), MAX_FIELD, "ref", &mut errs);
         let name = clean_text(&g("name"), MAX_FIELD, "name", &mut errs);
         let template = clean_text(&g("template"), MAX_TEMPLATE_NAME, "template", &mut errs);
@@ -403,6 +408,8 @@ pub fn import_payload(inst: &MailInstance, payload: &Value, template_default: Op
             errs.push("quote_attribution must be one line".into());
         }
 
+        // template: the row's, else the batch's, else the identity's default (host-set), else `default` at render
+        let template = template.or(tdef.clone()).or_else(|| inst.identity(identity.as_deref()).ok().and_then(|i| i.default_template.clone()));
         rows.push(Parsed {
             row: QueueRow {
                 id,
@@ -412,7 +419,7 @@ pub fn import_payload(inst: &MailInstance, payload: &Value, template_default: Op
                 name,
                 subject,
                 body,
-                template: template.or(tdef.clone()),
+                template,
                 placeholders,
                 r#ref,
                 identity,
@@ -425,6 +432,40 @@ pub fn import_payload(inst: &MailInstance, payload: &Value, template_default: Op
         });
     }
     (rows, invalid)
+}
+
+/// Top-level `subject` / `body` of an imported row → `placeholders.subject` / `placeholders.body` when the row's
+/// template has that `{slot}` (e.g. a signature template `Subject: {subject}` / `{body}` / signature), so a plain
+/// `{to, subject, body}` draft renders INSIDE the template with its signature. Against a template without the slot
+/// they stay overrides (the old meaning). Unknown template → unchanged (validation reports it).
+pub fn map_template_slots(c: &Connection, m: &mut QueueRow) -> Result<()> {
+    if m.subject.is_none() && m.body.is_none() {
+        return Ok(());
+    }
+    let tname = m.template.clone().unwrap_or_else(|| DEFAULT_TEMPLATE.into());
+    let Some(t) = get_template(c, KIND_CUSTOM, &tname)? else { return Ok(()) };
+    let tokens = render::template_tokens(&t.text);
+    for (k, slot) in [("subject", &mut m.subject), ("body", &mut m.body)] {
+        if tokens.iter().any(|x| x == k) && !m.placeholders.contains_key(k)
+            && let Some(v) = slot.take()
+        {
+            m.placeholders.insert(k.to_string(), v);
+        }
+    }
+    Ok(())
+}
+
+/// The body text a row fills into its template's `{body}` slot repeats the template's signature (or carries a
+/// `{logo}`)? `Some(first repeated line)`. Only a slot body is checked — a whole-body override replaces the
+/// template (signature included) and may carry its own `{logo}` line.
+pub fn signature_duplicate(c: &Connection, m: &QueueRow) -> Option<String> {
+    if m.body.is_some() {
+        return None;
+    }
+    let body = m.placeholders.get("body")?;
+    let tname = m.template.clone().unwrap_or_else(|| DEFAULT_TEMPLATE.into());
+    let sig = get_template(c, KIND_CUSTOM, &tname).ok().flatten().map(|t| render::signature_lines(&t.text)).unwrap_or_default();
+    render::duplicates_signature(body, &sig)
 }
 
 /// (subject, text, html) for one row. Subject and body overrides are independent; the rest comes from the
@@ -468,6 +509,9 @@ pub fn validate_mail(c: &Connection, inst: &MailInstance, m: &QueueRow) -> Vec<S
             e.push(format!("attachment missing on disk: {:?}", a.path));
         }
     }
+    if let Some(dup) = signature_duplicate(c, m) {
+        e.push(format!("body repeats the signature ({dup}), end the body at the sign-off"));
+    }
     if !e.is_empty() {
         return e;
     }
@@ -495,7 +539,10 @@ pub fn add_mails(c: &mut Connection, inst: &MailInstance, payload: &Value) -> Re
     let (mut imported, mut updated, mut skipped) = (0, 0, 0);
     let mut results = vec![];
     for p in rows {
-        let r = p.row;
+        let mut r = p.row;
+        if p.errors.is_empty() {
+            map_template_slots(&tx, &mut r)?;
+        }
         let exists: Option<String> = tx.query_row("SELECT state FROM mail_queue WHERE id = ?", [&r.id], |x| x.get(0)).optional()?;
         if exists.as_deref() == Some("sent") {
             skipped += 1;
@@ -549,13 +596,24 @@ pub fn add_mails(c: &mut Connection, inst: &MailInstance, payload: &Value) -> Re
 pub fn update_row(c: &mut Connection, inst: &MailInstance, id: &str, fields: &Value) -> Result<QueueRow> {
     let m = get_mail(c, id)?.ok_or_else(|| anyhow!("no mail with id {id:?} (not found)"))?;
     anyhow::ensure!(m.state != "sent", "this mail is already sent - cannot edit a sent row");
+    // an existing row keeps the template it rendered with (no identity default re-applied on edit)
     let mut merged = json!({"id": id, "to": m.to_email, "cc": m.cc, "bcc": m.bcc, "name": m.name, "subject": m.subject, "body": m.body,
-        "template": m.template, "ref": m.r#ref, "identity": m.identity, "placeholders": m.placeholders,
+        "template": m.template.clone().unwrap_or_else(|| DEFAULT_TEMPLATE.into()), "ref": m.r#ref, "identity": m.identity, "placeholders": m.placeholders,
         "attachments": m.attachments.iter().map(|a| json!({"path": a.path, "filename": a.filename})).collect::<Vec<_>>()});
     for (k, v) in serde_json::to_value(&m.reply)?.as_object().cloned().unwrap_or_default() {
         merged[k] = v;
     }
     if let Some(o) = fields.as_object() {
+        // a top-level subject/body edit of a row whose text sits in the template slot replaces that slot value
+        if !o.contains_key("placeholders") {
+            for k in ["subject", "body"] {
+                if o.get(k).is_some_and(|v| !v.is_null())
+                    && let Some(ph) = merged["placeholders"].as_object_mut()
+                {
+                    ph.remove(k);
+                }
+            }
+        }
         for k in ["to", "cc", "bcc", "name", "subject", "body", "template", "ref", "identity", "placeholders", "attachments"] {
             if let Some(v) = o.get(k) {
                 if k == "placeholders" && !(v.is_object() || v.is_null()) {
@@ -819,6 +877,111 @@ mod tests {
         assert_eq!((tp.text.as_str(), tp.prev_text.as_deref()), ("Subject: B\nBody B", Some("Subject: A\nBody A")));
         assert!(t.db.write(|c| save_template(c, KIND_CUSTOM, "x", "no subject\nbody")).is_err());
         assert!(t.db.write(|c| save_template(c, KIND_CUSTOM, "bad name", "Subject: a\nb")).is_err());
+    }
+
+    const ZW_TPL: &str = "Subject: {subject}\n\n{body}\n\n{logo}\n\nSuarezstr. 61\n14057 Berlin\n\n0172 52 52 531\nmail@zeitwerk-home.de\nhttps://zeitwerk-home.de/\n";
+
+    /// An instance like the hosts': zeitwerk + support default to template `zeitwerk`.
+    fn host_like(t: &testutil::TempDb) -> MailInstance {
+        t.db.write(|c| save_template(c, KIND_CUSTOM, "zeitwerk", ZW_TPL)).unwrap();
+        t.db.write(|c| save_template(c, KIND_CUSTOM, "quintlabs", "Subject: {subject}\n\n{body}\n")).unwrap();
+        testutil::zeitwerk().with_default_template("zeitwerk", "zeitwerk").with_default_template("support", "zeitwerk")
+    }
+
+    #[test]
+    fn signature_guard_refuses_a_pasted_block_not_an_address() {
+        let t = testutil::db();
+        let z = host_like(&t);
+        let pamono = "Hallo,\n\nbitte stellen Sie die Rechnungsadresse um auf:\n\nArtur Drozd Einzelunternehmen\nSuarezstraße 61\n14057 Berlin\n\nViele Grüße\nPhilip Drozd";
+        let pasted = "Danke!\n\nViele Grüße\nPhilip Drozd\n\nSuarezstr. 61\n14057 Berlin\n\n0172 52 52 531\nmail@zeitwerk-home.de";
+        let out = import(&t, &z, json!({"mails": [
+            {"id": "pamono", "to": "a@b.de", "subject": "Rechnungsadresse", "body": pamono},
+            {"id": "pasted", "to": "a@b.de", "subject": "S", "body": pasted},
+            {"id": "logo", "to": "a@b.de", "subject": "S", "body": "Grüße\n\n{logo}"},
+            {"id": "both", "to": "a@b.de", "subject": "S", "body": "B", "placeholders": {"subject": "S2"}},
+            {"id": "ph-pasted", "to": "a@b.de", "placeholders": {"subject": "S", "body": pasted}}
+        ]}));
+        let g = |id: &str| t.db.read(|c| get_mail(c, id)).unwrap().unwrap();
+        // (a) Pamono billing address in the body → ready, signature rendered once
+        let a = g("pamono");
+        assert_eq!((a.state.as_str(), a.errors.len()), ("ready", 0), "{:?}", a.errors);
+        let r = t.db.read(|c| render_row(c, &z, &a)).unwrap();
+        assert_eq!(r.subject, "Rechnungsadresse");
+        assert_eq!(r.text.matches("0172 52 52 531").count(), 1);
+        assert!(r.text.contains("Suarezstraße 61\n14057 Berlin\n\nViele Grüße\nPhilip Drozd"), "{}", r.text);
+        // (b) pasted signature block → error with the stated text
+        assert_eq!(g("pasted").state, "error");
+        assert_eq!(g("pasted").errors, vec!["body repeats the signature (Suarezstr. 61), end the body at the sign-off".to_string()]);
+        assert_eq!(g("ph-pasted").state, "error", "the old placeholders form is checked too");
+        // (c) {logo} in the body → error
+        assert!(g("logo").errors[0].starts_with("body repeats the signature ({logo})"), "{:?}", g("logo").errors);
+        // both forms at once → error
+        assert!(g("both").errors[0].contains("set subject/body once"), "{:?}", g("both").errors);
+        assert_eq!(out["imported"], 5);
+        // preview/send share the check: a later template edit that makes the body a duplicate is caught there
+        assert!(t.db.read(|c| Ok(validate_mail(c, &z, &g("pamono")))).unwrap().is_empty());
+    }
+
+    #[test]
+    fn template_defaults_from_the_identity() {
+        let t = testutil::db();
+        let z = host_like(&t);
+        let p = MailInstance::private().with_default_template("quintlabs", "quintlabs");
+        import(&t, &z, json!({"mails": [
+            {"id": "z1", "to": "a@b.de", "subject": "Hallo", "body": "Text"},
+            {"id": "s1", "to": "a@b.de", "identity": "support", "subject": "Hallo", "body": "Text"},
+            {"id": "x1", "to": "a@b.de", "template": "default", "placeholders": {"gutschein": "1"}}
+        ]}));
+        import(&t, &p, json!({"mails": [{"id": "q1", "to": "a@b.de", "subject": "Hello", "body": "Text\n\nBest regards\nPhilip"}]}));
+        let g = |id: &str| t.db.read(|c| get_mail(c, id)).unwrap().unwrap();
+        // (d) no template + identity zeitwerk (default and explicit support) → template `zeitwerk`
+        assert_eq!((g("z1").template.as_deref(), g("z1").state.as_str()), (Some("zeitwerk"), "ready"));
+        assert_eq!(g("z1").placeholders.get("body").map(String::as_str), Some("Text"));
+        assert_eq!(g("s1").template.as_deref(), Some("zeitwerk"));
+        assert_eq!(g("x1").template.as_deref(), Some("default"), "an explicit template wins");
+        // (e) quintlabs identity → `quintlabs`, no Zeitwerk signature
+        let q = g("q1");
+        assert_eq!((q.template.as_deref(), q.state.as_str()), (Some("quintlabs"), "ready"));
+        let r = t.db.read(|c| render_row(c, &p, &q)).unwrap();
+        assert_eq!(r.text, "Text\n\nBest regards\nPhilip");
+        // a batch template still wins over the identity default; no default set → unchanged (`default` at render)
+        import(&t, &z, json!({"template": "default", "mails": [{"id": "b1", "to": "a@b.de", "placeholders": {"gutschein": "1"}}]}));
+        assert_eq!(g("b1").template.as_deref(), Some("default"));
+        import(&t, &testutil::zeitwerk(), json!([{"id": "n1", "to": "a@b.de", "placeholders": {"gutschein": "1"}}]));
+        assert_eq!((g("n1").template, g("n1").state.as_str()), (None, "ready"));
+        // an edit of the body keeps the template and re-checks the guard
+        t.db.write(|c| update_row(c, &z, "z1", &json!({"body": "Neu\n\n0172 52 52 531\nmail@zeitwerk-home.de"}))).unwrap();
+        assert_eq!((g("z1").template.as_deref(), g("z1").state.as_str()), (Some("zeitwerk"), "error"));
+        t.db.write(|c| update_row(c, &z, "z1", &json!({"body": "Neu"}))).unwrap();
+        assert_eq!((g("z1").state.as_str(), g("z1").placeholders.get("body").map(String::as_str)), ("ready", Some("Neu")));
+    }
+
+    #[test]
+    fn digest_of_an_existing_placeholders_row_is_unchanged() {
+        // (f) the wrapper's old form (template + placeholders {subject, body}) renders and digests exactly as the
+        // new top-level form, so rows queued before the change keep their approval digest
+        let t = testutil::db();
+        let z = host_like(&t);
+        import(&t, &z, json!({"mails": [
+            {"id": "old", "to": "a@b.de", "template": "zeitwerk", "identity": "zeitwerk", "placeholders": {"subject": "Hallo", "body": "Text"}},
+        ]}));
+        let row = t.db.read(|c| get_mail(c, "old")).unwrap().unwrap();
+        let before = t.db.read(|c| render_digest(c, &z, &row)).unwrap();
+        // the same row through the new path (top-level subject/body, template from the identity)
+        let mut new_form = row.clone();
+        new_form.placeholders.clear();
+        new_form.subject = Some("Hallo".into());
+        new_form.body = Some("Text".into());
+        new_form.template = z.identity(None).unwrap().default_template.clone();
+        t.db.read(|c| map_template_slots(c, &mut new_form)).unwrap();
+        assert_eq!(new_form.placeholders, row.placeholders);
+        assert_eq!(t.db.read(|c| render_digest(c, &z, &new_form)).unwrap(), before);
+        // a row with a whole-body override against the signature template keeps its meaning (no slot fill at render)
+        let mut ov = row.clone();
+        ov.placeholders.clear();
+        ov.subject = Some("S".into());
+        ov.body = Some("Ganzer Text\n\n{logo}\n\nGruß".into());
+        assert!(t.db.read(|c| Ok(validate_mail(c, &z, &ov))).unwrap().is_empty(), "an override body may carry its own {{logo}}");
     }
 
     #[test]

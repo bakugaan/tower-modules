@@ -320,6 +320,36 @@ pub fn render_parts(subject_src: &str, body_src: &str, name: Option<&str>, to: &
     Ok(Rendered { subject, text, html })
 }
 
+/// The signature block of a template: its non-empty trimmed lines after the `{body}` line (the `{logo}` line and
+/// lines with other tokens left out, they cannot be compared literally). A template without a `{body}` line has
+/// no signature here → an empty list, so the duplicate check below is a no-op, never a false refusal.
+pub fn signature_lines(template_text: &str) -> Vec<String> {
+    let t = canon(template_text);
+    let mut lines = t.split('\n');
+    if !lines.any(|l| l.trim() == "{body}") {
+        return vec![];
+    }
+    lines.map(str::trim).filter(|l| !l.is_empty() && !l.contains('{') && !l.contains('}')).map(str::to_string).collect()
+}
+
+/// Does `body` repeat the signature? `Some(<what>)` when it contains `{logo}`, or when two or more CONSECUTIVE
+/// signature lines appear as consecutive non-empty body lines (trimmed, verbatim). One matching line alone — a
+/// street or a postcode in a billing address — passes.
+pub fn duplicates_signature(body: &str, sig: &[String]) -> Option<String> {
+    if body.contains("{logo}") {
+        return Some("{logo}".into());
+    }
+    let b: Vec<&str> = body.split('\n').map(str::trim).filter(|l| !l.is_empty()).collect();
+    for w in b.windows(2) {
+        if let Some(j) = sig.iter().position(|s| s == w[0])
+            && sig.get(j + 1).is_some_and(|s| s == w[1])
+        {
+            return Some(w[0].to_string());
+        }
+    }
+    None
+}
+
 /// Header checks on a rendered subject/body (after substitution): newline = header injection.
 pub fn check_rendered(r: &Rendered) -> Vec<String> {
     let mut e = vec![];
@@ -381,7 +411,7 @@ mod tests {
     use super::*;
 
     fn ident(logo: Option<std::path::PathBuf>) -> Identity {
-        Identity { key: "zeitwerk".into(), from: "Philip Drozd <philip@zeitwerk-home.de>".into(), reply_to: Some("philip@zeitwerk-home.de".into()), logo, logo_alt: "Zeitwerk Home".into() }
+        Identity { key: "zeitwerk".into(), from: "Philip Drozd <philip@zeitwerk-home.de>".into(), reply_to: Some("philip@zeitwerk-home.de".into()), logo, logo_alt: "Zeitwerk Home".into(), default_template: None }
     }
     fn ph(p: &[(&str, &str)]) -> BTreeMap<String, String> {
         p.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
@@ -464,6 +494,37 @@ mod tests {
         assert!(t.ends_with("Am 1.1. schrieb Anna:\n> Hallo\n>\n>\n> Frage?"), "{t}");
         assert!(h.contains("<blockquote") && h.ends_with("</blockquote></div></body></html>"));
         assert!(valid_msgid("<a@b>") && !valid_msgid("a@b") && !valid_msgid("<a@b>\r\nX: y"));
+    }
+
+    const ZW_TPL: &str = "Subject: {subject}\n\n{body}\n\n{logo}\n\nSuarezstr. 61\n14057 Berlin\n\n0172 52 52 531\nmail@zeitwerk-home.de\nhttps://zeitwerk-home.de/\n";
+
+    #[test]
+    fn signature_lines_after_body_slot() {
+        assert_eq!(signature_lines(ZW_TPL), vec!["Suarezstr. 61", "14057 Berlin", "0172 52 52 531", "mail@zeitwerk-home.de", "https://zeitwerk-home.de/"]);
+        // no body slot (or the slot moved into a line) → empty → the check is a no-op
+        assert!(signature_lines("Subject: x\n\nHallo {first_name},\n\n{logo}\n\nGrüße\nPhilip").is_empty());
+        assert!(signature_lines("Subject: {subject}\n\nText: {body}\n\nSuarezstr. 61\n14057 Berlin").is_empty());
+        // body slot last (Quintlabs) → nothing to repeat
+        assert!(signature_lines("Subject: {subject}\n\n{body}\n").is_empty());
+    }
+
+    #[test]
+    fn duplicate_signature_needs_a_block_not_a_word() {
+        let sig = signature_lines(ZW_TPL);
+        // (a) the Pamono billing address: street + postcode in the body pass
+        let pamono = "Hallo,\n\nbitte stellen Sie die Rechnungsadresse um auf:\n\nArtur Drozd Einzelunternehmen\nSuarezstraße 61\n14057 Berlin\n\nViele Grüße\nPhilip Drozd";
+        assert_eq!(duplicates_signature(pamono, &sig), None);
+        assert_eq!(duplicates_signature("Adresse: Suarezstr. 61\nund sonst nichts", &sig), None);
+        assert_eq!(duplicates_signature("Wir sitzen in\n14057 Berlin", &sig), None);
+        // (b) a pasted signature block, with or without the blank lines
+        let pasted = "Danke!\n\nViele Grüße\nPhilip Drozd\n\nSuarezstr. 61\n14057 Berlin\n\n0172 52 52 531";
+        assert_eq!(duplicates_signature(pasted, &sig).as_deref(), Some("Suarezstr. 61"));
+        assert_eq!(duplicates_signature("Grüße\n  0172 52 52 531\n\n  mail@zeitwerk-home.de ", &sig).as_deref(), Some("0172 52 52 531"));
+        // (c) a {logo} token in the body
+        assert_eq!(duplicates_signature("Grüße\n\n{logo}", &sig).as_deref(), Some("{logo}"));
+        assert_eq!(duplicates_signature("Grüße\n\n{logo}", &[]).as_deref(), Some("{logo}"));
+        // no signature known → only {logo} refuses
+        assert_eq!(duplicates_signature(pasted, &[]), None);
     }
 
     #[test]

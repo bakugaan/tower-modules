@@ -72,20 +72,23 @@ pub struct Identity {
     pub logo: Option<PathBuf>,
     /// `alt` text of the logo image.
     pub logo_alt: String,
+    /// Custom template a row of this identity uses when the import names none (row and batch). Set by the
+    /// host's instance (template names are host data); `None` = the instance-wide `default` template.
+    pub default_template: Option<String>,
 }
 
 impl Identity {
     /// Philip Drozd <philip@zeitwerk-home.de>, red-signature logo.
     pub fn zeitwerk() -> Identity {
-        Identity { key: "zeitwerk".into(), from: "Philip Drozd <philip@zeitwerk-home.de>".into(), reply_to: Some("philip@zeitwerk-home.de".into()), logo: Some(PathBuf::from(ZEITWERK_LOGO)), logo_alt: "Zeitwerk Home".into() }
+        Identity { key: "zeitwerk".into(), from: "Philip Drozd <philip@zeitwerk-home.de>".into(), reply_to: Some("philip@zeitwerk-home.de".into()), logo: Some(PathBuf::from(ZEITWERK_LOGO)), logo_alt: "Zeitwerk Home".into(), default_template: None }
     }
     /// Zeitwerk Home <support@zeitwerk-home.de>, red-signature logo.
     pub fn support() -> Identity {
-        Identity { key: "support".into(), from: "Zeitwerk Home <support@zeitwerk-home.de>".into(), reply_to: Some("support@zeitwerk-home.de".into()), logo: Some(PathBuf::from(ZEITWERK_LOGO)), logo_alt: "Zeitwerk Home".into() }
+        Identity { key: "support".into(), from: "Zeitwerk Home <support@zeitwerk-home.de>".into(), reply_to: Some("support@zeitwerk-home.de".into()), logo: Some(PathBuf::from(ZEITWERK_LOGO)), logo_alt: "Zeitwerk Home".into(), default_template: None }
     }
     /// Philip Drozd <pdrozd@quintlabs.com>, no logo.
     pub fn quintlabs() -> Identity {
-        Identity { key: "quintlabs".into(), from: "Philip Drozd <pdrozd@quintlabs.com>".into(), reply_to: Some("pdrozd@quintlabs.com".into()), logo: None, logo_alt: String::new() }
+        Identity { key: "quintlabs".into(), from: "Philip Drozd <pdrozd@quintlabs.com>".into(), reply_to: Some("pdrozd@quintlabs.com".into()), logo: None, logo_alt: String::new(), default_template: None }
     }
 }
 
@@ -235,6 +238,14 @@ impl MailInstance {
     /// The same instance with a host newsletter list (ADR 0034): recipients + "Abmelden" come from the host.
     pub fn with_newsletter_source(mut self, src: Arc<dyn NewsletterSource>) -> MailInstance {
         self.newsletter_source = Some(src);
+        self
+    }
+    /// The same instance with `template` as the default custom template of identity `key` (a row of that
+    /// identity without a template renders with it). An unknown key is a no-op.
+    pub fn with_default_template(mut self, key: &str, template: &str) -> MailInstance {
+        for i in self.identities.iter_mut().filter(|i| i.key == key) {
+            i.default_template = Some(template.to_string());
+        }
         self
     }
     /// The identity for a row: absent/empty → the default (first); unknown or not owned here → error.
