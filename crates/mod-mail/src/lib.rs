@@ -14,7 +14,10 @@
 //! Safety order of a send: VALIDATE → RENDER → CONFIRM (digest) → CLAIM (ledger) → SEND → RECORD. Live sending
 //! is off unless the instance's env flag (`ZWERK_MAIL_SEND` / `TW_MAIL_SEND`) is `on`.
 
+pub mod attachments;
 pub mod followup;
+pub mod imap;
+pub mod inbox;
 pub mod legacy;
 pub mod mcp;
 pub mod newsletter;
@@ -41,6 +44,7 @@ pub const PERMISSION: &str = "mail";
 pub const MIGRATIONS: &[Migration] = &[
     Migration { name: "001_init", sql: include_str!("../migrations/001_init.sql") },
     Migration { name: "002_newsletter_send", sql: include_str!("../migrations/002_newsletter_send.sql") },
+    Migration { name: "003_inbox", sql: include_str!("../migrations/003_inbox.sql") },
 ];
 
 /// UI + server-text language of an instance (ADR 0018).
@@ -415,9 +419,9 @@ mod tests {
     fn module_shape() {
         let m = MailModule::with_transport(testutil::zeitwerk(), Arc::new(FakeTransport::new()));
         assert_eq!((m.id(), m.permission()), ("mail", Some("mail")));
-        assert_eq!(m.migrations().len(), 2);
+        assert_eq!(m.migrations().len(), 3);
         let names: Vec<_> = m.mcp_tools().iter().map(|t| t.name).collect();
-        assert_eq!(names, vec!["mail_draft", "mail_preview", "mail_send", "mail_test", "mail_status", "mail_sent_out"]);
+        assert_eq!(names, vec!["mail_draft", "mail_preview", "mail_send", "mail_test", "mail_status", "mail_sent_out", "mail_inbox", "mail_read", "mail_brief", "mail_attachments", "mail_inbox_sync"]);
         for t in m.mcp_tools() {
             let d = (t.def)();
             assert_eq!(d["name"], t.name);

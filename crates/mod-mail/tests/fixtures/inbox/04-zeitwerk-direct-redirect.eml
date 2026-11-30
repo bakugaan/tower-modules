@@ -1,0 +1,87 @@
+X-Envelope-To: <support@zeitwerk-home.de>
+Authentication-Results: strato.com; dmarc=pass (p=NONE sp=NONE)
+ header.from="example.com"; dkim=pass header.d="example.com" header.s="s1";
+ spf=pass smtp.mailfrom="example.com"
+From: Kunde Muster <kunde4@example.com>
+To: Philip Drozd <mail@zeitwerk-home.de>
+Subject: AW: RE 10000 / Tisch Z000
+Date: Mon, 30 Nov 2026 13:10:35 +0100
+Message-ID: <fixture-04-zeitwerk-direct-redirect@example.com>
+In-Reply-To: <parent-04-zeitwerk-direct-redirect@example.com>
+References: <root-04-zeitwerk-direct-redirect@example.com>
+ <parent-04-zeitwerk-direct-redirect@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="b34020872-952816"
+
+--b34020872-952816
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+Lorem ipsum dolor sit amet, Zeile 0 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+
+
+Lorem ipsum dolor sit amet, Zeile 4 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+
+
+Lorem ipsum dolor sit amet, Zeile 8 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+
+
+Lorem ipsum dolor sit amet, Zeile 12 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+
+
+
+
+
+
+
+Lorem ipsum dolor sit amet, Zeile 21 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+--b34020872-952816
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<html><head><style>p{margin:0}</style></head><body>
+<p>Lorem ipsum dolor sit amet, Zeile 0 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<br>
+<br>
+<br>
+<p>Lorem ipsum dolor sit amet, Zeile 4 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<br>
+<br>
+<br>
+<p>Lorem ipsum dolor sit amet, Zeile 8 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<br>
+<br>
+<br>
+<p>Lorem ipsum dolor sit amet, Zeile 12 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<p>Lorem ipsum dolor sit amet, Zeile 24 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+</body></html>
+
+--b34020872-952816--
