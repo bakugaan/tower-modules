@@ -7,7 +7,8 @@
 //! Implemented here: the store (send ledger with folded-in Resend evidence, Custom queue, templates, run lock,
 //! settings), the renderer, the Resend transport behind [`Transport`], the Custom and Sent Out routes +
 //! background auto-recheck, the MCP tools, Follow-up + Overview (feature-flagged, over the host's
-//! [`FollowupSource`]), Newsletter (subscriber CSVs, writer spawn, local send log), the one-shot legacy import
+//! [`FollowupSource`]), Newsletter (recipients from the host's [`NewsletterSource`], else the subscriber CSVs;
+//! writer spawn; real send), the one-shot legacy import
 //! ([`legacy`]) and the UI tabs (EN + DE).
 //!
 //! Safety order of a send: VALIDATE → RENDER → CONFIRM (digest) → CLAIM (ledger) → SEND → RECORD. Live sending
@@ -144,6 +145,33 @@ pub trait FollowupSource: Send + Sync {
     }
 }
 
+/// One mailable newsletter recipient from the host: address + display name (may be empty).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NewsletterRecipient {
+    pub email: String,
+    pub name: String,
+}
+
+/// Host-supplied newsletter list (ADR 0034 §5): when an instance has one, the Newsletter tab's list, check, send and
+/// "Abmelden" go through it and the Mailchimp CSV folder is ignored. zwerk: `clients` with `newsletter = 'Abonniert'`.
+/// Local `mail_nl_unsub` rows stay an exclusion on top of it.
+pub trait NewsletterSource: Send + Sync {
+    /// Every address the host allows to be mailed (consent given). mod-mail still lower-cases, validates and
+    /// de-duplicates them and drops local opt-outs. Called inside a read transaction.
+    fn recipients(&self, c: &rusqlite::Connection) -> anyhow::Result<Vec<NewsletterRecipient>>;
+    /// Record an opt-out in the host's data (through its write door, with `actor`). Returns how many host records
+    /// changed; 0 = the address is not in the host's data (mod-mail then keeps a local opt-out instead).
+    fn unsubscribe(&self, db: &Db, email: &str, actor: &str) -> anyhow::Result<usize>;
+    /// Per-status counts for the tab's chips, e.g. `[("Abonniert", 370), ("Abgemeldet", 52)]`. Empty = no chips.
+    fn counts(&self, _c: &rusqlite::Connection) -> anyhow::Result<Vec<(String, i64)>> {
+        Ok(vec![])
+    }
+    /// Short label of the source shown on the tab (e.g. "Kunden · Newsletter = Abonniert").
+    fn label(&self) -> String {
+        String::new()
+    }
+}
+
 /// An instance of the mail module — a config value (ADR 0022 §1).
 #[derive(Clone)]
 pub struct MailInstance {
@@ -153,6 +181,8 @@ pub struct MailInstance {
     pub features: Features,
     pub newsletter: NewsletterCfg,
     pub followup_source: Option<Arc<dyn FollowupSource>>,
+    /// Host newsletter list (ADR 0034); `None` = the CSV folder in `newsletter.subscriber_source` (or empty).
+    pub newsletter_source: Option<Arc<dyn NewsletterSource>>,
     /// Env var that turns live sending on (`"on"`), e.g. `ZWERK_MAIL_SEND`. Off by default.
     pub send_env: &'static str,
     /// Env var that allows Resend reads (Verify / auto-recheck) while sending is off, e.g. `ZWERK_MAIL_VERIFY`.
@@ -180,6 +210,7 @@ impl MailInstance {
             features: Features { followup: true, newsletter: true, overview: true },
             newsletter,
             followup_source,
+            newsletter_source: None,
             send_env: "ZWERK_MAIL_SEND",
             verify_env: "ZWERK_MAIL_VERIFY",
             fake_env: "ZWERK_MAIL_FAKE",
@@ -194,11 +225,17 @@ impl MailInstance {
             features: Features { followup: false, newsletter: true, overview: false },
             newsletter: NewsletterCfg::default(),
             followup_source: None,
+            newsletter_source: None,
             send_env: "TW_MAIL_SEND",
             verify_env: "TW_MAIL_VERIFY",
             fake_env: "TW_MAIL_FAKE",
             allowed_users: None,
         }
+    }
+    /// The same instance with a host newsletter list (ADR 0034): recipients + "Abmelden" come from the host.
+    pub fn with_newsletter_source(mut self, src: Arc<dyn NewsletterSource>) -> MailInstance {
+        self.newsletter_source = Some(src);
+        self
     }
     /// The identity for a row: absent/empty → the default (first); unknown or not owned here → error.
     pub fn identity(&self, key: Option<&str>) -> anyhow::Result<&Identity> {
