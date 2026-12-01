@@ -1715,7 +1715,6 @@ dependencies = [
 [[package]]
 name = "tower-core"
 version = "0.8.42"
-source = "git+file:///home/julian/projects/tower-core?tag=v0.8.42#414eb2ff512842bb74ff828d28c10e4f966d921b"
 dependencies = [
  "anyhow",
  "axum",
@@ -1730,7 +1729,6 @@ dependencies = [
 [[package]]
 name = "tower-files"
 version = "0.8.42"
-source = "git+file:///home/julian/projects/tower-core?tag=v0.8.42#414eb2ff512842bb74ff828d28c10e4f966d921b"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1767,8 +1765,7 @@ checksum = "121c2a6cda46980bb0fcd1647ffaf6cd3fc79a013de288782836f6df9c48780e"
 
 [[package]]
 name = "tower-queue"
-version = "0.8.6"
-source = "git+file:///home/julian/projects/tower-core?tag=v0.8.6#091b7386e4d939a69c4c48e152727e11ab06e855"
+version = "0.8.42"
 dependencies = [
  "serde",
  "serde_json",

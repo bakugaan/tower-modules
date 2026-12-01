@@ -6,9 +6,8 @@ resolver = "3"
 edition = "2024"
 version = "0.1.71"
 
-# Shared modules for the tower apps (zwerk, TriebWerk). Each crate depends on the kernel by the SAME tag the
-# apps use (today v0.7.2 — re-check `grep tower-core ~/projects/{zwerk,triebwerk}/Cargo.toml` before bumping),
-# so an app linking a module from here never pulls a second copy of tower-core.
+# Shared modules for the tower apps (zwerk, TriebWerk). Each crate depends on the kernel by path — the SAME
+# ~/projects/tower-core master checkout the apps use (ADR 0036) — so an app never links a second tower-core copy.
 [workspace.dependencies]
 anyhow = "1"
 axum = { version = "0.8", features = ["multipart"] }
@@ -38,12 +37,16 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 # blocking HTTPS (rustls) for the Resend transport — one POST per mail, never retried.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
-tower-core = { git = "file:///home/julian/projects/tower-core", tag = "v0.8.42" }
+tower-core = { path = "../tower-core/crates/tower-core" }
 # file store helper (kernel crate): the module's own pictures live in <data>/lab/runs/... via Store.
-tower-files = { git = "file:///home/julian/projects/tower-core", tag = "v0.8.42" }
+tower-files = { path = "../tower-core/crates/tower-files" }
 # queue daemon client only (tower-queued admission) — no daemon/axum/sqlite parts.
-tower-queue = { git = "file:///home/julian/projects/tower-core", tag = "v0.8.6", default-features = false, features = ["async"] }
+tower-queue = { path = "../tower-core/crates/tower-queue", default-features = false, features = ["async"] }
 
 [profile.release]
 opt-level = 3
 codegen-units = 4
+
+[profile.dev]
+# full debuginfo of deps ≈ 500 GB per repo; backtraces keep names + lines
+debug = "line-tables-only"
