@@ -619,13 +619,23 @@ pub(crate) fn flatten_white(img: image::RgbaImage) -> image::RgbImage {
 
 /// Only a run whose subject is a product can land on one (ADR 0037) — an upload run's result is
 /// its output file. Checked before `done_run_jpg`, so the hint wins over a missing file.
+/// The typed error lets the web layer answer 409; everywhere else it reads as its text.
+#[derive(Debug)]
+pub struct NoProductTarget(pub i64);
+impl std::fmt::Display for NoProductTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Lauf {} hat kein Produkt als Gegenstand — das Ergebnis ist die Ausgabedatei (Download).", self.0)
+    }
+}
+impl std::error::Error for NoProductTarget {}
+
 pub fn require_product_subject(db: &Db, run_id: i64) -> Result<()> {
     let subj: String = db.read(|c| {
         c.query_row("SELECT subject_entity FROM lab_runs WHERE run_id = ?", [run_id], |r| r.get::<_, String>(0))
             .map_err(|_| anyhow!("Lauf {run_id} nicht gefunden"))
     })?;
     if subj != "products" {
-        bail!("Lauf {run_id} hat kein Produkt als Gegenstand — das Ergebnis ist die Ausgabedatei (Download).");
+        return Err(NoProductTarget(run_id).into());
     }
     Ok(())
 }

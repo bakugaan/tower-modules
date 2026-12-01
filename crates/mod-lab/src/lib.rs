@@ -725,10 +725,20 @@ mod web {
     // The apply routes refuse by the RUN's subject, never by the instance (ADR 0037):
     // runs::require_product_subject runs before any output file is read or decoded.
 
+    /// A run without a product subject answers 409 with the download hint (ADR 0037); every other
+    /// engine error keeps the module's usual 400 text.
+    fn subject_conflict(e: anyhow::Error) -> ApiError {
+        if e.downcast_ref::<runs::NoProductTarget>().is_some() {
+            ApiError(StatusCode::CONFLICT, e.to_string())
+        } else {
+            e.into()
+        }
+    }
+
     async fn apply_run(State(h): S, Path(id): Path<i64>, Json(b): Json<ApplyIn>) -> R<Json<Value>> {
         let db = h.db.clone();
         let data = h.data.clone();
-        let v = join(tokio::task::spawn_blocking(move || runs::apply(&db, &data, id, &b.as_, ACTOR))).await??;
+        let v = join(tokio::task::spawn_blocking(move || runs::apply(&db, &data, id, &b.as_, ACTOR))).await?.map_err(subject_conflict)?;
         if let (Some(pid), Some(batch)) = (v["product_id"].as_i64(), v["batch"].as_i64()) {
             h.emit("products", &[pid], ACTOR, Some(batch));
         }
@@ -746,7 +756,7 @@ mod web {
     async fn apply_many(State(h): S, Json(b): Json<ApplyManyIn>) -> R<Json<Value>> {
         let db = h.db.clone();
         let data = h.data.clone();
-        let v = join(tokio::task::spawn_blocking(move || runs::apply_many(&db, &data, &b.run_ids, &b.as_, ACTOR))).await??;
+        let v = join(tokio::task::spawn_blocking(move || runs::apply_many(&db, &data, &b.run_ids, &b.as_, ACTOR))).await?.map_err(subject_conflict)?;
         if let (Some(pid), Some(batch)) = (v["product_id"].as_i64(), v["batch"].as_i64()) {
             h.emit("products", &[pid], ACTOR, Some(batch));
         }
@@ -762,7 +772,7 @@ mod web {
         let name = body.and_then(|Json(b)| b.name).filter(|n| !n.trim().is_empty());
         let db = h.db.clone();
         let data = h.data.clone();
-        let v = join(tokio::task::spawn_blocking(move || runs::new_product(&db, &data, id, name.as_deref(), ACTOR))).await??;
+        let v = join(tokio::task::spawn_blocking(move || runs::new_product(&db, &data, id, name.as_deref(), ACTOR))).await?.map_err(subject_conflict)?;
         if let (Some(pid), Some(batch)) = (v["product_id"].as_i64(), v["batch"].as_i64()) {
             h.emit("products", &[pid], ACTOR, Some(batch));
         }
