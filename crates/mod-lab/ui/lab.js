@@ -13,10 +13,11 @@
    (POST /transform, GET /info — no engine), queue tiles polling GET runs every 2 s
    (runs started via MCP show up too), Stop / JPG / PNG / Apply / new colour product.
 
-   Two front doors (ADR 0026 §5 as amended by ADR 0029): a ROW-shaped instance opens the page from its
-   two product row actions (#lab&nr= / #lab&ids=) and has no nav entry; a PAGE-shaped instance (no
-   products table) lists `lab` in its nav — bare #lab: upload-only, every run an upload run, no apply /
-   new product, the output file is the result.
+   The front door is the instance's surface (ADR 0037; GET /api/m/lab/surface → rows | page | rows+page):
+   rows — the two product row actions open #lab&nr= / #lab&ids=, the bare page is deep-link only;
+   page — `lab` sits in the app's nav (no products table); rows+page (zwerk) — both doors at once.
+   Bare #lab is always the upload cockpit: every run an upload run, no apply / new product — an
+   upload run's result is its output file (the server refuses apply by the run's subject).
    Behaviour ported from hermes-web's imagelab.js (swatch = mean colour of the central 60 %,
    white plate); restyled on zwerk's app.css tokens. No inline handlers (CSP). */
 (function () {
@@ -268,8 +269,9 @@
     // GET /api/rows/{entity}/{id} nests the fields under `values` (title = name); flatten them here
     // or artikel_no is undefined and POST /runs is rejected (422 "Error", 2026-11-10).
     const v = row.values || {};
-    // Module-page cockpit (a page-shaped instance, ADR 0026 §5): no product row at all — the only
-    // source is the user's upload and every run is an upload run (artikel_no 0, subject 'upload').
+    // Upload cockpit (bare #lab, on any surface — surface = rows | page | rows+page, ADR 0026 §5 /
+    // 0037): no product row at all — the only source is the user's upload and every run is an
+    // upload run (artikel_no 0, subject 'upload').
     const pageMode = !!opts.upload;
     if (pageMode) {
       row = Object.assign({}, row, { artikel_no: 0, name: '' });
@@ -1100,7 +1102,7 @@
   }
 
   // ── the page (ADR 0029): #lab · #lab&nr=<AD>[&img=<i>] · #lab&ids=<row ids> ─────────────────────
-  // Every instance has the page; only a page-shaped one lists it in its nav (ADR 0026 §5 as amended).
+  // Every instance has the page; the app lists it in its nav when its surface has a page (ADR 0037).
   // Upload cockpit: no product row — the source is the user's upload and every run is an upload run.
   function openLabUpload() { openLab({ id: 0, artikel_no: 0, name: '' }, 0, { upload: true }); }
   // the page's own address (without a record opened over it / the window flag): what baseHash() returns
@@ -1132,8 +1134,8 @@
     else openLabUpload();
   }
   zw.pages.lab = { title: 'Image Lab', icon: '🎨', show: showLabPage, addr: () => curAddr };
-  // a row-shaped instance reaches the page from its row actions only: not listed in the ⌘O switcher
-  api('/api/m/lab/surface').then(d => { if (d && d.page_shaped === false) zw.pages.lab.search = false; }).catch(() => {});
+  // surface "rows" reaches the page from its row actions only: not listed in the ⌘O switcher (ADR 0037)
+  api('/api/m/lab/surface').then(d => { if (d && d.surface === 'rows') zw.pages.lab.search = false; }).catch(() => {});
   // another lab address while the page is open (typed / pasted / a row action) → show it; the kernel only
   // calls show() when the page itself changes
   addEventListener('hashchange', () => {
