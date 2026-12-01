@@ -617,6 +617,19 @@ pub(crate) fn flatten_white(img: image::RgbaImage) -> image::RgbImage {
     }).collect()).expect("pixel count")
 }
 
+/// Only a run whose subject is a product can land on one (ADR 0037) — an upload run's result is
+/// its output file. Checked before `done_run_jpg`, so the hint wins over a missing file.
+pub fn require_product_subject(db: &Db, run_id: i64) -> Result<()> {
+    let subj: String = db.read(|c| {
+        c.query_row("SELECT subject_entity FROM lab_runs WHERE run_id = ?", [run_id], |r| r.get::<_, String>(0))
+            .map_err(|_| anyhow!("Lauf {run_id} nicht gefunden"))
+    })?;
+    if subj != "products" {
+        bail!("Lauf {run_id} hat kein Produkt als Gegenstand — das Ergebnis ist die Ausgabedatei (Download).");
+    }
+    Ok(())
+}
+
 /// Read a run that finished, and turn its PNG into the JPEG zwerk stores (alpha flattened on white).
 fn done_run_jpg(db: &Db, data: &Path, run_id: i64) -> Result<(Value, Vec<u8>)> {
     let run = get_run(db, run_id)?;
@@ -659,6 +672,11 @@ pub fn apply_many(db: &Db, data: &Path, run_ids: &[i64], as_: &str, actor: &str)
     }
     if as_ == "cover" && run_ids.len() > 1 {
         bail!("cover geht nur mit einem Lauf");
+    }
+    // every run must have a product as its subject BEFORE anything is read or encoded (ADR 0037);
+    // `apply` delegates here, so both entry points answer with the hint, not "Ausgabedatei fehlt"
+    for &id in run_ids {
+        require_product_subject(db, id)?;
     }
     // encode every JPEG before taking the write lock
     let mut items = Vec::with_capacity(run_ids.len());
@@ -724,6 +742,7 @@ pub fn apply_many(db: &Db, data: &Path, run_ids: &[i64], as_: &str, actor: &str)
 /// assigns a new AD number and the core defaults; stock, price-independent workflow and every
 /// Notion/Shopify link stay behind. One batch, incl. the variant's picture.
 pub fn new_product(db: &Db, data: &Path, run_id: i64, name: Option<&str>, actor: &str) -> Result<Value> {
+    require_product_subject(db, run_id)?;
     let (run, jpg) = done_run_jpg(db, data, run_id)?;
     let src_id = run["product_id"].as_i64().ok_or_else(|| anyhow!("run {run_id} hat keine product_id"))?;
     let src_artikel = run["artikel_no"].as_i64().ok_or_else(|| anyhow!("run {run_id} hat keine artikel_no"))?;
@@ -918,6 +937,25 @@ mod subject_tests {
         // the output path is product-free and under <data>/lab/runs/<run_id>/
         let out = run["output_path"].as_str().map(PathBuf::from).unwrap_or_else(|| output_path(&dir, id));
         assert!(out.ends_with(Path::new("lab").join("runs").join(id.to_string()).join("out.png")), "output under the run dir: {}", out.display());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A product-free run may never land on a product: `apply`, `apply_many` and `new_product` all
+    /// refuse with the download hint — and no output file exists, which proves the subject guard
+    /// runs before the output is read (ADR 0037; keys on the run, so it holds in BOTH apps).
+    #[test]
+    fn product_free_runs_refuse_every_apply_path() {
+        let (db, dir, sha) = setup("refuse");
+        let req = NewRun { artikel_no: 0, tool: "freisteller".into(), upload_sha: Some(sha), ..Default::default() };
+        let (id, _) = enqueue(&db, &req, "tester").unwrap();
+        for (what, err) in [
+            ("apply", apply(&db, &dir, id, "append", "tester").unwrap_err().to_string()),
+            ("apply_many", apply_many(&db, &dir, &[id], "append", "tester").unwrap_err().to_string()),
+            ("new_product", new_product(&db, &dir, id, None, "tester").unwrap_err().to_string()),
+        ] {
+            assert!(err.contains("kein Produkt als Gegenstand"), "{what} must hint the download: {err}");
+            assert!(!err.contains("Ausgabedatei fehlt"), "{what} must check the subject before the file: {err}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
