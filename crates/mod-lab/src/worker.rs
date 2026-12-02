@@ -143,13 +143,17 @@ pub const NEED_GPU0_MIB: u64 = 14_000;
 /// ram claim: 32 GiB + the daemon's 4 GiB ram margin = today's 36 GB MemAvailable guard.
 pub const NEED_RAM_MIB: u64 = 32_768;
 pub const LANE: &str = "comfy";
+/// The local chat model's lane (ADR 0038): a model session holds it while it works, so a run waits for the
+/// session's hold to end instead of unloading Strata in the middle of it.
+pub const MODEL_LANE: &str = "model";
 /// Holder name of the proxy lease the worker registers for an already loaded Strata.
 pub const STRATA_HOLDER: &str = "strata@zwerk-lab";
 
-/// The run's step needs. A warm engine (unit already up) claims only the lane: its VRAM/RAM are
-/// already in use, and nvidia-smi cannot tell whose, so a device claim would never pass the reality check.
+/// The run's step needs: lanes `comfy` + `model`. A warm engine (unit already up) claims only the lanes:
+/// its VRAM/RAM are already in use, and nvidia-smi cannot tell whose, so a device claim would never pass
+/// the reality check.
 pub fn job_needs(warm: bool) -> tower_queue::Needs {
-    let mut n = tower_queue::Needs { lanes: vec![LANE.into()], ..Default::default() };
+    let mut n = tower_queue::Needs { lanes: vec![LANE.into(), MODEL_LANE.into()], ..Default::default() };
     if !warm {
         n.devices.insert("gpu0".into(), NEED_GPU0_MIB);
         n.devices.insert("ram".into(), NEED_RAM_MIB);
@@ -252,7 +256,7 @@ async fn admit(db: &Arc<Db>, engine: &Arc<dyn Engine>, cfg: &Config, id: i64, wa
             Err(e) => return Admit::Fallback(format!("Strata-Lease: {e}")),
         }
     }
-    let job = NewJob { name: format!("Image Lab Lauf {id}"), holder: Some(crate::ACTOR.into()), priority: 0, steps: vec![job_needs(warm)], ttl_s: Some(cfg.queue_ttl_s) };
+    let job = NewJob { name: format!("Image Lab Lauf {id}"), holder: Some(crate::ACTOR.into()), priority: 0, steps: vec![job_needs(warm)], ttl_s: Some(cfg.queue_ttl_s), ..Default::default() };
     let job_id = match engine.q_enqueue(job).await {
         Ok(it) => it.id,
         Err(e) => {
@@ -1883,8 +1887,8 @@ mod tests {
         assert_eq!(items.len(), 1);
         let j = &items[0];
         assert_eq!((j.kind, j.state), (tower_queue::Kind::Job, tower_queue::State::Done));
-        assert_eq!(j.steps[0], job_needs(false), "cold run claims gpu0 + ram + lane comfy");
-        assert_eq!(j.steps[0].lanes, vec!["comfy".to_string()]);
+        assert_eq!(j.steps[0], job_needs(false), "cold run claims gpu0 + ram + lanes comfy and model");
+        assert_eq!(j.steps[0].lanes, vec!["comfy".to_string(), "model".to_string()]);
         assert_eq!(j.steps[0].devices.get("gpu0"), Some(&NEED_GPU0_MIB));
         let _ = std::fs::remove_dir_all(&dir);
     }
