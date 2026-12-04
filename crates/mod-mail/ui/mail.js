@@ -158,7 +158,7 @@ async function showMail() {
   if (S.detail || $('#detail').classList.contains('open')) closeDetail();
   S.review = true; S.page = 'mail'; S.start = false; S.hist = false; S.doc = null; renderSide();
   pageHash('#mail');
-  $('#title').textContent = `✉️ ${mt('title')}`; renderCrumbs(); $('#bar').innerHTML = ''; $('#selbar').classList.remove('on'); $('#gear').hidden = true;
+  pageTitle('mail'); $('#bar').innerHTML = ''; $('#selbar').classList.remove('on'); $('#gear').hidden = true;
   const v = $('#view'); v.innerHTML = ''; v.append(waitBox());
   ML.cfg = await api(`${MAIL_API}/config`).catch(fail); if (!ML.cfg) return;
   const f = ML.cfg.features || {};

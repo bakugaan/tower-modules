@@ -298,8 +298,8 @@
     // ── header: #title + #bar of the app frame (the page header) ──
     const pill = h('span', { class: 'lab-pill', title: K('lab.prev') + '/' + K('lab.next') + ': vorheriges/nächstes Bild · ' + K('lab.flip') + ': Ergebnis ↔ sein Original · ' + K('lab.select_all') + ': alle Bilder wählen' }, '…');
     const title = pageMode
-      ? '🎨 Image Lab'
-      : '🎨 Image Lab — AD-' + nr + (row.name ? ' ' + row.name : '') + (set ? ' · ' + (set.findIndex(x => x.id === row.id) + 1) + '/' + set.length + ' ausgewählt' : '');
+      ? 'Image Lab'
+      : 'Image Lab — AD-' + nr + (row.name ? ' ' + row.name : '') + (set ? ' · ' + (set.findIndex(x => x.id === row.id) + 1) + '/' + set.length + ' ausgewählt' : '');
     // product-bound: a link back to the record (opens it over this page; modifier clicks via data-href)
     const recHref = () => baseHash() + '&re=products&row=' + st.productId;
     const back = pageMode ? null : h('a', { class: 'btn sm lab-back', href: recHref(), 'data-href': recHref(), 'data-title': 'AD-' + nr, title: t('crumb.back_to', { title: 'AD-' + nr }),
@@ -1081,7 +1081,7 @@
     };
 
     // ── mount into the app frame: #title, #bar, #view (ADR 0029 §4 — a page, never a fixed overlay) ──
-    $('#title').textContent = title; $('#title').title = title; renderCrumbs();
+    pageTitle('lab', title); $('#title').title = title;   // kernel: the lab's icon (header image or glyph) + text, then the crumbs
     $('#bar').replaceChildren(...[back, pill].filter(Boolean));
     // data-submit-scope: the kernel's ⌘↩ (dialog.submit) clicks this page's [data-submit] button
     st.el = h('div', { class: 'lab-page', 'data-keys-own': '', 'data-submit-scope': '' }, h('div', { class: 'lab-body' }, left, main, queue));
@@ -1123,7 +1123,7 @@
     // address: a lab address stays (a record opened over it keeps its &re=…&row=); any other → push #lab
     if (!/^#lab(&|$)/.test(location.hash)) pageHash(addr);
     else if (!/(^#|&)row=/.test(location.hash) && location.hash !== addr) history.replaceState(history.state, '', addr);
-    $('#title').textContent = '🎨 Image Lab'; $('#title').title = ''; renderCrumbs(); $('#tabs').innerHTML = ''; $('#bar').innerHTML = ''; $('#selbar').classList.remove('on'); $('#gear').hidden = true;
+    pageTitle('lab'); $('#title').title = ''; $('#tabs').innerHTML = ''; $('#bar').innerHTML = ''; $('#selbar').classList.remove('on'); $('#gear').hidden = true;
     $('#view').replaceChildren(waitBox());
     const q = new URLSearchParams(addr.slice(4));
     const ids = (q.get('ids') || '').split(',').map(Number).filter(n => n > 0), nr = Number(q.get('nr')), img = Number(q.get('img')) || 0;
