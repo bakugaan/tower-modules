@@ -1,16 +1,12 @@
-/* Repositories (shared crate tower-modules/mod-repos, one instance per app) — the version badge in the sidebar
-   (#side .brand .ver). Tooltip text follows the app's UI language (ADR 0018: zwerk German, TriebWerk English);
-   the wiki pages stay English (the wiki's default language).
+/* Repositories (shared crate tower-modules/mod-repos, one instance per app) — the version badge in the header
+   (#side .brand .ver). Tooltip text follows the app's UI language (ADR 0018: zwerk German, TriebWerk English).
    Hover → tooltip with the version of every related repository (GET /api/m/repos/summary, cached 60 s).
-   Click → the wiki on "repos" (overview); each repo slot there opens "repo:<name>" = its git history.
-   The kernel wiki has no module hook for extra entries, so this file wraps api() for the
-   wiki's own calls: /api/wiki/index gains the entries (tab Platform), /api/wiki/repos + /api/wiki/repo:<name>
-   are answered from /api/m/repos/wiki/<key>. Every other call passes through untouched. No inline JS (CSP). */
+   Click → the wiki on "repos" (the repos by layer); each repo slot there opens "repo:<name>". The wiki entries
+   and pages come from the server (the module's WikiSource), like every other wiki page. No inline JS (CSP). */
 const RP = { sum: null, at: 0, busy: null };
-const RP_KEY = k => k === 'repos' || /^repo:[a-z0-9_-]+$/.test(k);
 const RP_T = {
-  en: { unreach: 'not reachable', notfound: 'not found', uncommitted: 'uncommitted', click: 'Click: repositories + git history' },
-  de: { unreach: 'nicht erreichbar', notfound: 'nicht gefunden', uncommitted: 'nicht committet', click: 'Klick: Repositories + Git-Verlauf' },
+  en: { unreach: 'not reachable', notfound: 'not found', uncommitted: 'uncommitted', click: 'Click: repositories, how they fit together, git history' },
+  de: { unreach: 'nicht erreichbar', notfound: 'nicht gefunden', uncommitted: 'nicht committet', click: 'Klick: Repositories, wie sie zusammenhängen, Git-Verlauf' },
 };
 function rpT(k, s) {
   let lang; try { lang = S.lang; } catch { /* before boot */ }
@@ -49,22 +45,3 @@ document.addEventListener('click', e => {
   e.preventDefault(); e.stopPropagation();
   zw.wiki?.open('repos');
 }, true);
-
-/* wiki: the entries + pages of this module, through the wiki's own api() calls */
-const rpApi = api;
-api = async function (path, opt = {}) {
-  const m = /^\/api\/wiki\/([^?]+)/.exec(path);
-  if (!m || (opt.method && opt.method !== 'GET')) return rpApi(path, opt);
-  const key = decodeURIComponent(m[1]);
-  if (key === 'index') {
-    const r = await rpApi(path, opt);
-    const s = await rpSummary();
-    if (s && Array.isArray(r.entries) && !r.entries.some(x => x.key === 'repos')) {
-      r.entries.push({ key: 'repos', name: 'Repositories', icon: '🗂', category: 'platform', subgroup: 'Repositories' });
-      for (const x of s.repos) r.entries.push({ key: `repo:${x.name}`, name: x.name, icon: x.icon, category: 'platform', subgroup: 'Repositories' });
-    }
-    return r;
-  }
-  if (RP_KEY(key)) return rpApi(`/api/m/repos/wiki/${encodeURIComponent(key)}`);
-  return rpApi(path, opt);
-};
