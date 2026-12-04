@@ -1,28 +1,29 @@
-//! mod-repos — the repositories an app is built from, behind the version badge in the sidebar. One crate, one
+//! mod-repos — the repositories an app is built from, behind the version badge in the header. One crate, one
 //! **instance** per app ([`ReposInstance`]): the app passes its name + version, its repo list, its own workspace
-//! `Cargo.toml` (via `include_str!`, so the pinned kernel/module tags are the ones the binary was built from),
-//! the env var naming the repo root and its UI language.
+//! `Cargo.toml` (via `include_str!`), the env var naming the repo root and its UI language.
 //!
 //! - Hover on the badge (`#side .brand .ver`) → tooltip with the version of every related repo.
-//! - Click → the wiki opens on `repos` (overview); each repo slot opens `repo:<name>` = its git history.
+//! - Click → the wiki opens on `repos` (the repos by layer and how they depend on each other); each repo slot
+//!   opens `repo:<name>`: its layer and role, its crates and the app modules built from them, what it depends on
+//!   and what uses it, how it is built and shipped, and its git history.
 //!
-//! The kernel wiki has no module hook for extra entries, so `ui/repos.js` answers the two key families itself:
-//! it wraps `api()` for `/api/wiki/index` (adds the entries, category "platform") and for `/api/wiki/repos` +
-//! `/api/wiki/repo:<name>` (served here as wiki-page JSON). Everything else passes through.
+//! The wiki pages come through the kernel's module hook ([`Module::wiki_source`] → [`WikiSource`]), so they run
+//! through the kernel's page tail: place in the system, glossary names, `<!-- wiki:repo:<name> -->` prose, the
+//! staleness guard. Repo pages set `"repo"`, so the kernel places them in the repo they describe.
 //!
-//! Versions: the app = the version the app passes in; `tower-core` = the kernel tags pinned in the app's
-//! workspace manifest (grouped); `tower-modules` = the module tags pinned there; every other repo = its newest
-//! git tag. Every repo also shows its live HEAD, branch and newest tag. Git runs read-only
-//! (`git -C <repo> log/describe/status`) on the fixed instance list — no path ever comes from a request.
+//! Versions: the app = the version the app passes in; `tower-core` / `tower-modules` = tags pinned in the app's
+//! workspace manifest when it pins by tag, else (path deps, ADR 0036) the repo's newest tag like every other repo.
+//! Git and the manifests are read read-only on the fixed instance list — no path ever comes from a request.
 //!
-//! Routes (nested under `/api/m/repos`, behind auth): `GET /summary` · `GET /wiki/{key}` (`repos` | `repo:<name>`).
+//! Routes (nested under `/api/m/repos`, behind auth): `GET /summary` (the badge tooltip).
 //! The wiki page JSON is English (the wiki's default language); the badge tooltip follows the UI language.
 
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use tower_core::module::Module;
+use tower_core::wiki::{IndexEntry, Wiki, WikiSource};
 
 /// Module id: `/api/m/repos`.
 pub const ID: &str = "repos";
@@ -52,11 +53,32 @@ pub struct ReposInstance {
     pub app_version: &'static str,
     /// The repositories, in display order.
     pub repos: Vec<Repo>,
-    /// The app's workspace `Cargo.toml` (`include_str!`), read for the pinned kernel / module tags.
+    /// The app's workspace `Cargo.toml` (`include_str!`), read for kernel / module tags pinned by tag.
     pub workspace_toml: &'static str,
     /// Env var holding the root of the repo dirs (e.g. `TW_REPOS_ROOT`); unset → `$HOME/projects`.
     pub root_env: &'static str,
     pub lang: Lang,
+}
+
+/// One crate of a repo, read from its `crates/<dir>/Cargo.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CrateInfo {
+    /// `crates/<dir>` (the form `Module::crate_dir` uses).
+    pub dir: String,
+    pub name: String,
+    pub description: String,
+    /// Binaries it builds: `[[bin]]` names, else the package name when it has `src/main.rs`.
+    pub bins: Vec<String>,
+}
+
+/// Display name of a layer (`Wiki::layer_of`).
+fn layer_name(layer: &str) -> &'static str {
+    match layer {
+        "kernel" => "Kernel",
+        "shared" => "Shared modules",
+        "docs" => "Docs",
+        _ => "App",
+    }
 }
 
 impl ReposInstance {
@@ -65,6 +87,10 @@ impl ReposInstance {
         std::env::var_os(self.root_env).map(PathBuf::from).unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("projects")
         })
+    }
+
+    fn repo(&self, name: &str) -> Option<&Repo> {
+        self.repos.iter().find(|r| r.name == name)
     }
 
     /// Live state of one repo: HEAD, branch, last commit, newest tag, uncommitted file count.
@@ -90,32 +116,81 @@ impl ReposInstance {
                "version": version, "head": head, "branch": branch, "date": date, "tag": tag, "dirty": dirty})
     }
 
-    /// `GET /summary`: every repo's state (tooltip + wiki index).
+    /// `GET /summary`: every repo's state (the badge tooltip).
     pub fn summary(&self) -> Value {
         json!({"app": self.app_version, "lang": self.lang, "repos": self.repos.iter().map(|r| self.repo_state(r)).collect::<Vec<_>>()})
     }
 
-    /// Wiki page `repos`: the overview, one slot per repo (→ `repo:<name>`).
-    pub fn overview_page(&self) -> Value {
+    /// The crates of a repo: every `crates/<dir>/Cargo.toml`, sorted by dir. Empty for a repo without crates.
+    pub fn crates(&self, name: &str) -> Vec<CrateInfo> {
+        let base = self.root().join(name).join("crates");
+        let Ok(rd) = std::fs::read_dir(&base) else { return vec![] };
+        let mut out: Vec<CrateInfo> = rd
+            .flatten()
+            .filter_map(|d| {
+                let dir = d.path();
+                let toml = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+                let mut c = manifest_info(&toml);
+                if c.bins.is_empty() && dir.join("src/main.rs").is_file() {
+                    c.bins.push(c.name.clone());
+                }
+                c.dir = format!("crates/{}", d.file_name().to_string_lossy());
+                Some(c)
+            })
+            .collect();
+        out.sort_by(|a, b| a.dir.cmp(&b.dir));
+        out
+    }
+
+    /// The listed repos a repo's root manifest depends on by path (`path = "../<repo>/crates/<crate>"`),
+    /// in list order: `[(repo, [crate dir names])]`.
+    pub fn path_deps(&self, name: &str) -> Vec<(&'static str, Vec<String>)> {
+        let toml = std::fs::read_to_string(self.root().join(name).join("Cargo.toml")).unwrap_or_default();
+        let names: Vec<&'static str> = self.repos.iter().map(|r| r.name).filter(|n| *n != name).collect();
+        path_deps_in(&toml, &names)
+    }
+
+    /// Wiki page `repos`: the repos by layer (top uses bottom) and the path dependencies between them.
+    pub fn overview_page(&self, w: &Wiki) -> Value {
         let s = self.summary();
         let repos = s["repos"].as_array().cloned().unwrap_or_default();
-        let items: Vec<Value> = repos.iter().map(|r| json!({
-            "ref": format!("repo:{}", r["name"].as_str().unwrap_or("")),
-            "name": r["name"], "icon": r["icon"], "note": r["role"], "value": short_line(r),
-        })).collect();
+        let order = ["app", "shared", "kernel", "docs"];
+        let mut sorted: Vec<&Value> = repos.iter().collect();
+        sorted.sort_by_key(|r| order.iter().position(|l| *l == w.layer_of(r["name"].as_str().unwrap_or(""))).unwrap_or(9));
+        let items: Vec<Value> = sorted.iter().map(|r| {
+            let name = r["name"].as_str().unwrap_or("");
+            json!({"ref": format!("repo:{name}"), "name": name, "icon": r["icon"],
+                   "note": format!("{} — {}", layer_name(w.layer_of(name)), r["role"].as_str().unwrap_or("")), "value": short_line(r)})
+        }).collect();
+        let mut deps = vec![];
+        for r in &self.repos {
+            for (to, crates) in self.path_deps(r.name) {
+                deps.push(json!({"name": format!("{} → {to}", r.name), "note": format!("path deps: {}", crates.join(", "))}));
+            }
+        }
+        if let Some(d) = w.docs_repo().filter(|d| self.repo(d).is_some()) {
+            deps.push(json!({"name": format!("{} → {d}", self.app), "note": "read at runtime: the wiki's prose ({ENV}_DOC)"}));
+        }
+        let mut sections = vec![json!({"id": "repos", "title": "Repositories by layer — the app uses the shared modules, both use the kernel", "items": items})];
+        if !deps.is_empty() {
+            sections.push(json!({"id": "deps", "title": "How they depend on each other", "items": deps}));
+        }
         json!({
-            "key": "repos", "name": "Repositories", "icon": "🗂", "kinds": ["Platform"], "category": "platform",
+            "kind": "repos", "name": "Repositories", "icon": "🗂", "kinds": ["Platform", "Architecture"],
             "stats": [stat("App version", format!("{} {}", self.app, self.app_version)), stat("Repositories", repos.len() as i64),
                       json!({"label": "Root", "value": self.root().display().to_string(), "deep": true})],
-            "sections": [{"id": "repos", "title": "Repositories — click one for its git history", "items": items}],
+            "sections": sections,
         })
     }
 
-    /// Wiki page `repo:<name>`: state + the last `n` commits. None = not one of the instance's repos.
-    pub fn repo_page(&self, name: &str, n: usize) -> Option<Value> {
-        let r = self.repos.iter().find(|r| r.name == name)?;
+    /// Wiki page `repo:<name>`: layer, role and live state; its crates and the modules of this app built from
+    /// them; what it depends on and what uses it; how it is built and shipped; the last `n` commits.
+    /// None = not one of the instance's repos.
+    pub fn repo_page(&self, w: &Wiki, name: &str, n: usize) -> Option<Value> {
+        let r = self.repo(name)?;
         let st = self.repo_state(r);
-        let mut stats = vec![stat("Role", r.role)];
+        let layer = w.layer_of(r.name);
+        let mut stats = vec![stat("Layer", layer_name(layer)), stat("Role", r.role)];
         let mut sections = vec![];
         if st["found"] == true {
             stats.push(stat("Version", st["version"].clone()));
@@ -125,6 +200,81 @@ impl ReposInstance {
                 stats.push(stat("Newest tag", t));
             }
             stats.push(stat("Uncommitted files", st["dirty"].clone()));
+        } else {
+            stats.push(stat("State", "repository not found"));
+        }
+        stats.push(json!({"label": "Path", "value": st["path"], "deep": true}));
+
+        // what is built from here: one line per crate; a crate an app module lives in links that module
+        let mods: Vec<(&'static str, &'static str, String)> = w.mods.iter().filter_map(|m| {
+            let (repo, dir) = w.module_home(m.id);
+            (repo == r.name).then(|| (m.id, m.label, dir))
+        }).collect();
+        let mut built = vec![];
+        for c in self.crates(r.name) {
+            let module = mods.iter().find(|(_, _, dir)| *dir == c.dir);
+            let mut parts: Vec<String> = vec![];
+            if let Some((_, label, _)) = module {
+                parts.push(format!("module {label}"));
+            }
+            if !c.bins.is_empty() {
+                parts.push(format!("binary {}", c.bins.join(", ")));
+            }
+            if !c.description.is_empty() {
+                parts.push(c.description.clone());
+            }
+            let note = (!parts.is_empty()).then(|| parts.join(" — "));
+            match module {
+                Some((id, _, _)) => built.push(json!({"ref": format!("module:{id}"), "name": c.name, "icon": "🧩", "note": note})),
+                None => built.push(json!({"name": c.name, "note": note})),
+            }
+        }
+        if layer == "docs" {
+            built.push(json!({"name": "The wiki's prose", "note": "modules/, platform/, decisions/, glossary.md, guides/ — read per request from {ENV}_DOC; an edit shows without a deploy"}));
+        }
+        if !built.is_empty() {
+            sections.push(json!({"id": "bestandteile", "title": "What is built from here", "items": built}));
+        }
+
+        // relations: the listed repos this one uses (by path), and those that use it
+        let mut uses: Vec<Value> = self.path_deps(r.name).into_iter().map(|(to, crates)| self.repo_slot(to, format!("path deps: {}", crates.join(", ")))).collect();
+        let docs = w.docs_repo().filter(|d| self.repo(d).is_some());
+        if r.name == self.app {
+            if let Some(d) = &docs {
+                uses.push(self.repo_slot(self.repo(d).map(|x| x.name).unwrap_or(""), "read at runtime: the wiki's prose ({ENV}_DOC)".into()));
+            }
+        }
+        if !uses.is_empty() {
+            sections.push(json!({"id": "uses", "title": "Uses", "items": uses}));
+        }
+        let mut used_by: Vec<Value> = self.repos.iter().filter(|o| o.name != r.name).filter_map(|o| {
+            let (_, crates) = self.path_deps(o.name).into_iter().find(|(to, _)| *to == r.name)?;
+            Some(self.repo_slot(o.name, format!("path deps: {}", crates.join(", "))))
+        }).collect();
+        if docs.as_deref() == Some(r.name) {
+            used_by.push(self.repo_slot(self.app, "reads it at runtime ({ENV}_DOC)".into()));
+        }
+        if !used_by.is_empty() {
+            sections.push(json!({"id": "used_by", "title": "Used by", "items": used_by}));
+        }
+
+        // how it is built and shipped: the kernel's platform pages
+        let mut how = vec![json!({"ref": "repos", "name": "All repositories", "icon": "🗂"})];
+        let mut keys = vec!["platform:repos", "platform:dev", "platform:deploy"];
+        if self.crates(r.name).iter().any(|c| c.name == "tower-queue") {
+            keys.push("platform:queue");
+        }
+        if layer == "docs" {
+            keys = vec!["platform:docs", "platform:repos"];
+        }
+        for k in keys {
+            if let Some(c) = tower_core::wiki::concept(k) {
+                how.push(json!({"ref": k, "name": c.name, "icon": c.icon}));
+            }
+        }
+        sections.push(json!({"id": "andere_wege", "title": "Build, ship, read on", "items": how}));
+
+        if st["found"] == true {
             let dir = self.root().join(r.name);
             let fmt = "--format=%h%x1f%cs%x1f%an%x1f%D%x1f%s";
             let log = git(&dir, &["log", &format!("-{n}"), fmt]).unwrap_or_default();
@@ -136,22 +286,75 @@ impl ReposInstance {
                 Some(json!({"name": format!("{h} · {d}"), "note": note}))
             }).collect();
             sections.push(json!({"id": "history", "title": format!("Git history (last {})", items.len()), "items": items}));
-        } else {
-            stats.push(stat("State", "repository not found"));
         }
-        stats.push(json!({"label": "Path", "value": st["path"], "deep": true}));
-        sections.push(json!({"id": "up", "title": "Repositories", "items": [{"ref": "repos", "name": "All repositories", "icon": "🗂"}]}));
-        Some(json!({"key": format!("repo:{name}"), "name": name, "icon": r.icon, "kinds": ["Repository"], "category": "platform",
+        Some(json!({"kind": "repo", "name": name, "icon": r.icon, "kinds": ["Repository", layer_name(layer)], "repo": r.name,
                     "stats": stats, "sections": sections}))
     }
 
-    /// Wiki page by key: `repos` or `repo:<name>`.
-    pub fn wiki_page(&self, key: &str) -> Option<Value> {
+    fn repo_slot(&self, name: &str, note: String) -> Value {
+        let icon = self.repo(name).map(|r| r.icon).unwrap_or("🗂");
+        json!({"ref": format!("repo:{name}"), "name": name, "icon": icon, "note": note})
+    }
+}
+
+/// The module's wiki entries (the kernel's [`WikiSource`] hook): `repos` + one `repo:<name>` per listed repo.
+impl WikiSource for ReposInstance {
+    fn entries(&self, _w: &Wiki) -> Vec<IndexEntry> {
+        let e = |key: String, name: &str, icon: &str| IndexEntry { key, name: name.to_string(), icon: icon.to_string(), category: "platform", subgroup: "Repositories".into() };
+        let mut v = vec![e("repos".into(), "Repositories", "🗂")];
+        v.extend(self.repos.iter().map(|r| e(format!("repo:{}", r.name), r.name, r.icon)));
+        v
+    }
+    fn page(&self, w: &Wiki, key: &str) -> Option<Value> {
         match key {
-            "repos" => Some(self.overview_page()),
-            k => self.repo_page(k.strip_prefix("repo:")?, 60),
+            "repos" => Some(self.overview_page(w)),
+            k => self.repo_page(w, k.strip_prefix("repo:")?, 30),
         }
     }
+}
+
+/// `[package]` name + description and `[[bin]]` names of a crate manifest (line-based; enough for ours).
+pub fn manifest_info(toml: &str) -> CrateInfo {
+    let mut c = CrateInfo::default();
+    let mut section = "";
+    for l in toml.lines() {
+        let l = l.trim();
+        if l.starts_with('[') {
+            section = if l == "[package]" { "package" } else if l == "[[bin]]" { "bin" } else { "" };
+            continue;
+        }
+        let Some((k, v)) = l.split_once('=') else { continue };
+        let v = v.trim();
+        let Some(v) = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else { continue };
+        match (section, k.trim()) {
+            ("package", "name") => c.name = v.to_string(),
+            ("package", "description") => c.description = v.to_string(),
+            ("bin", "name") => c.bins.push(v.to_string()),
+            _ => {}
+        }
+    }
+    c
+}
+
+/// Path dependencies of a manifest into the given repos: `path = "../<repo>/crates/<crate>"` →
+/// `[(repo, [crate…])]` in `repos` order, each crate once.
+pub fn path_deps_in<'a>(toml: &str, repos: &[&'a str]) -> Vec<(&'a str, Vec<String>)> {
+    let mut out: Vec<(&'a str, Vec<String>)> = vec![];
+    for l in toml.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
+        for r in repos {
+            let needle = format!("\"../{r}/crates/");
+            let Some(i) = l.find(&needle) else { continue };
+            let rest = &l[i + needle.len()..];
+            let cr = rest[..rest.find(['"', '/']).unwrap_or(rest.len())].to_string();
+            match out.iter_mut().find(|(x, _)| x == r) {
+                Some((_, v)) if !v.contains(&cr) => v.push(cr),
+                Some(_) => {}
+                None => out.push((r, vec![cr])),
+            }
+        }
+    }
+    out.sort_by_key(|(r, _)| repos.iter().position(|x| x == r));
+    out
 }
 
 /// Tags pinned in a workspace manifest for the crates from repo `repo` (`tower-core` or `tower-modules`):
@@ -191,7 +394,7 @@ fn kernel_version(pins: &[(String, String)]) -> String {
         .join(" · ")
 }
 
-fn git(dir: &PathBuf, args: &[&str]) -> Option<String> {
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let o = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
@@ -214,34 +417,23 @@ fn stat(label: &str, value: impl Into<Value>) -> Value {
 #[cfg(feature = "web")]
 mod web {
     use super::ReposInstance;
-    use axum::extract::Path;
     use axum::http::StatusCode;
     use axum::routing::get;
     use axum::{Json, Router};
-    use serde_json::Value;
     use std::sync::Arc;
     use tower_core::module::web::ApiError;
 
-    async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, ApiError> {
-        tokio::task::spawn_blocking(f).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-    }
-
     pub fn routes(inst: Arc<ReposInstance>) -> Router {
-        let i1 = inst.clone();
         let summary = move || {
-            let i = i1.clone();
-            async move { Ok::<_, ApiError>(Json(blocking(move || i.summary()).await?)) }
-        };
-        let wiki = move |Path(key): Path<String>| {
             let i = inst.clone();
             async move {
-                let k = key.clone();
-                blocking(move || i.wiki_page(&k)).await?
-                    .map(Json::<Value>)
-                    .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("wiki: {key} not found")))
+                tokio::task::spawn_blocking(move || i.summary())
+                    .await
+                    .map(Json)
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
             }
         };
-        Router::new().route("/summary", get(summary)).route("/wiki/{key}", get(wiki))
+        Router::new().route("/summary", get(summary))
     }
 }
 
@@ -268,13 +460,16 @@ impl Module for ReposModule {
     fn crate_dir(&self) -> Option<&'static str> {
         Some("~/projects/tower-modules/crates/mod-repos")
     }
-    // no entities, no migrations, no MCP tools: git is the source, read live.
+    // no entities, no migrations, no MCP tools: git and the manifests are the source, read live.
     #[cfg(feature = "web")]
     fn routes(&self, _host: Arc<tower_core::module::Host>) -> Option<axum::Router> {
         Some(web::routes(self.inst.clone()))
     }
     fn ui_js(&self) -> Option<&'static str> {
         Some(include_str!("../ui/repos.js"))
+    }
+    fn wiki_source(&self) -> Option<Arc<dyn WikiSource>> {
+        Some(self.inst.clone())
     }
 }
 
@@ -303,6 +498,13 @@ mod-local = { path = "crates/mod-local" }
         }
     }
 
+    fn wiki(i: ReposInstance) -> (Arc<ReposInstance>, Wiki) {
+        let m = ReposModule::new(i);
+        let src = m.inst.clone();
+        let mods: Vec<Arc<dyn Module>> = vec![Arc::new(m)];
+        (src, Wiki::new(&mods, &[], "philip"))
+    }
+
     #[test]
     fn pins_come_from_the_workspace_manifest() {
         let p = pinned_tags(TOML, "tower-core");
@@ -320,31 +522,66 @@ mod-local = { path = "crates/mod-local" }
         assert_eq!(kernel_version(&p), "v0.1.0 (core) · v0.2.1 (queue)");
     }
 
+    /// Manifests are read line by line: package name/description, `[[bin]]` names, path deps grouped per repo
+    /// (comments and in-repo paths ignored, each crate once).
     #[test]
-    fn unknown_keys_and_repos_are_refused() {
-        let i = inst("someapp", "MOD_REPOS_TEST_ROOT_NONE");
-        assert!(i.wiki_page("repo:../etc").is_none());
-        assert!(i.wiki_page("repo:zwerk").is_none());
-        assert!(i.wiki_page("entity:tasks").is_none());
-        assert!(i.wiki_page("repos").is_some());
+    fn manifests_give_crates_bins_and_path_deps() {
+        let c = manifest_info("[package]\nname = \"tower-queue\"\ndescription = \"The queue\"\n\n[features]\nname = \"x\"\n\n[[bin]]\nname = \"tower-queued\"\npath = \"src/main.rs\"\n");
+        assert_eq!((c.name.as_str(), c.description.as_str(), c.bins.clone()), ("tower-queue", "The queue", vec!["tower-queued".to_string()]));
+        let app = "# x = { path = \"../tower-modules/crates/mod-old\" }\n\
+            tower-core = { path = \"../tower-core/crates/tower-core\" }\n\
+            tower-queue = { path = \"../tower-core/crates/tower-queue\", default-features = false }\n\
+            tower-core-again = { path = \"../tower-core/crates/tower-core\" }\n\
+            mod-mail = { path = \"../tower-modules/crates/mod-mail\" }\n\
+            mod-cases = { path = \"crates/mod-cases\" }\n";
+        assert_eq!(path_deps_in(app, &["tower-modules", "tower-core"]), vec![
+            ("tower-modules", vec!["mod-mail".to_string()]),
+            ("tower-core", vec!["tower-core".to_string(), "tower-queue".to_string()]),
+        ]);
     }
 
     #[test]
-    fn this_repo_has_a_history_page() {
-        // the checkout this test runs in (tower-modules or a worktree of it): its parent is the root
+    fn unknown_keys_and_repos_are_refused() {
+        let (i, w) = wiki(inst("someapp", "MOD_REPOS_TEST_ROOT_NONE"));
+        assert!(i.page(&w, "repo:../etc").is_none());
+        assert!(i.page(&w, "repo:zwerk").is_none());
+        assert!(i.page(&w, "entity:tasks").is_none());
+        assert!(i.page(&w, "repos").is_some());
+        let keys: Vec<String> = i.entries(&w).into_iter().map(|e| e.key).collect();
+        assert_eq!(keys, ["repos", "repo:someapp", "repo:tower-core", "repo:tower-modules"]);
+    }
+
+    /// The real checkout this test runs in (tower-modules or a worktree of it) next to the kernel: its page names
+    /// its layer, lists its crates with mod-repos linked as the module built there, what it uses (the kernel by
+    /// path) and its history; the kernel's page lists it under "Used by".
+    #[test]
+    fn repo_pages_show_structure_relations_and_history() {
         let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
         let name: &'static str = Box::leak(repo.file_name().unwrap().to_string_lossy().into_owned().into_boxed_str());
         unsafe { std::env::set_var("MOD_REPOS_TEST_ROOT", repo.parent().unwrap()) };
-        let i = inst(name, "MOD_REPOS_TEST_ROOT");
-        let pg = i.repo_page(name, 5).unwrap();
-        assert_eq!(pg["sections"][0]["id"], "history");
-        assert!(!pg["sections"][0]["items"].as_array().unwrap().is_empty());
+        let mut i = inst(name, "MOD_REPOS_TEST_ROOT");
+        if name != "tower-modules" {
+            i.repos.retain(|r| r.name != "tower-modules");   // a worktree stands in for tower-modules
+        }
+        let (i, w) = wiki(i);
+        let pg = i.page(&w, &format!("repo:{name}")).unwrap();
+        let sec = |p: &Value, id: &str| p["sections"].as_array().unwrap().iter().find(|s| s["id"] == id).cloned().unwrap_or(Value::Null);
+        let built = sec(&pg, "bestandteile");
+        assert!(built["items"].as_array().unwrap().iter().any(|x| x["name"] == "mod-lab"), "{built}");
+        assert_eq!(pg["repo"], name);
+        let uses = sec(&pg, "uses");
+        assert!(uses["items"].as_array().unwrap().iter().any(|x| x["ref"] == "repo:tower-core"), "{uses}");
+        let hist = sec(&pg, "history");
+        assert!(!hist["items"].as_array().unwrap().is_empty());
+        let kernel = i.page(&w, "repo:tower-core").unwrap();
+        assert_eq!(kernel["stats"][0]["value"], "Kernel");
+        assert!(sec(&kernel, "used_by")["items"].as_array().unwrap().iter().any(|x| x["ref"] == format!("repo:{name}")), "{kernel}");
         let s = i.summary();
         assert_eq!(s["repos"][0]["version"], "9.9.9", "the app row shows the app's version");
         assert_eq!(s["lang"], "en");
-        let o = i.overview_page();
-        assert_eq!(o["sections"][0]["items"].as_array().unwrap().len(), 3);
-        assert_eq!(o["sections"][0]["items"][0]["ref"], format!("repo:{name}"));
+        let o = i.page(&w, "repos").unwrap();
+        assert_eq!(o["sections"][0]["items"].as_array().unwrap().len(), i.repos.len());
         assert!(o["stats"][0]["value"].as_str().unwrap().ends_with(" 9.9.9"));
+        assert!(sec(&o, "deps")["items"].as_array().unwrap().iter().any(|x| x["name"] == format!("{name} → tower-core")), "{o}");
     }
 }

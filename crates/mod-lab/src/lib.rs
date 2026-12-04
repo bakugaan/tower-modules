@@ -201,6 +201,9 @@ impl Module for LabModule {
     fn label(&self) -> &'static str {
         "Image Lab"
     }
+    fn crate_dir(&self) -> Option<&'static str> {
+        Some("~/projects/tower-modules/crates/mod-lab")
+    }
     fn migrations(&self) -> &'static [Migration] {
         MIGRATIONS
     }
