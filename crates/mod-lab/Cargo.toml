@@ -19,7 +19,7 @@ chrono.workspace = true
 image.workspace = true
 # random seed when a run does not pin one.
 rand.workspace = true
-# loopback HTTP to ComfyUI (:8188) and Strata (:8080) from the worker.
+# loopback HTTP to ComfyUI (:8188) and the model gate tw-gate (:8080) from the worker.
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

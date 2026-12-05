@@ -36,7 +36,7 @@ pub fn tools() -> Vec<McpTool> {
             writer: true,
             def: || {
                 json!({"name": "lab_generate",
-                     "description": "Queue one Image Lab job (FLUX 3 Image Klein on the local GPU via ComfyUI) for a product: tool 'freisteller' = cut-out (product on pure white), 'bearbeiten' = apply the given prompt to the picture, 'umfaerben' = recolour one region (target) to hex/value. Asynchronous: returns a run_id at once; a run takes 1-3 min (Strata unload + engine start). Never mutates product images — use lab_apply / lab_new_product afterwards. Agents running ON the local Strata model must not poll lab_run in a loop (each run unloads Strata).",
+                     "description": "Queue one Image Lab job (FLUX 3 Image Klein on the local GPU via ComfyUI) for a product: tool 'freisteller' = cut-out (product on pure white), 'bearbeiten' = apply the given prompt to the picture, 'umfaerben' = recolour one region (target) to hex/value. Asynchronous: returns a run_id at once; a run takes 1-3 min (local model unload + engine start). Never mutates product images — use lab_apply / lab_new_product afterwards. Agents running ON the local chat model must not poll lab_run in a loop (each run unloads the local model).",
                      "inputSchema": {"type": "object",
                         "properties": {
                             "artikel_no": {"anyOf": [{"type": "integer"}, {"type": "string"}], "description": "Artikel-Nr. of the product: 1737 or \"AD-1737\""},
@@ -93,7 +93,7 @@ pub fn tools() -> Vec<McpTool> {
             writer: false,
             def: || {
                 json!({"name": "lab_run",
-                     "description": "One Image Lab run by run_id: status (pending/running/done/error/cancelled), phase, error, and output_path once done. Read it once after the run should be over — do not poll in a loop (each generation competes with the local Strata model for the GPU).",
+                     "description": "One Image Lab run by run_id: status (pending/running/done/error/cancelled), phase, error, and output_path once done. Read it once after the run should be over — do not poll in a loop (each generation competes with the local chat model for the GPU).",
                      "inputSchema": {"type": "object", "properties": {"run_id": {"type": "integer"}}, "required": ["run_id"]}})
             },
             call: |c: &ToolCtx, a: &Value| {
