@@ -25,7 +25,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 regex = "1"
 # a random 64-bit seed when a run does not pin one.
 rand = "0.8"
-# loopback HTTP to ComfyUI (:8188) and Strata (:8080) from the worker.
+# loopback HTTP to ComfyUI (:8188) and the model gate tw-gate (:8080) from the lab worker.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
 rusqlite = { version = "0.37", features = ["bundled", "serde_json"] }
 serde = { version = "1", features = ["derive"] }
