@@ -5,7 +5,11 @@
      the newest events under the facts (ADR 0031); an event opens its own record;
    - the documents strip (kernel, images as thumbnails) and the child dossiers (kernel linked list) on that page;
    - one bar button each way between dossiers and facts/events, and facts ↔ keys (ADR 0025 §4, hunt pattern; kernel
-     doorBtn: the entity's icon + label).
+     doorBtn: the entity's icon + label);
+   - door rows (ADR 0043): a dossier whose `opens` is an internal address (`#e=parts`) opens that address on a plain
+     open in this window instead of its record. The record entry is REPLACED (closeDetail + location.replace), so
+     Back returns to the list and never re-enters the redirect; a record window (double click / ⌘-click) still
+     shows the row itself, so it stays editable.
    Strings: own DE/EN table by the app language (ADR 0018). No inline handlers (CSP script-src 'self'). */
 (function () {
   'use strict';
@@ -29,9 +33,10 @@
   };
 
   // kernel record-page data: the documents strip is on by default (kernel ≥ 0.8.19) — facts and keys opt out (the
-  // documents backing a fact hang on its dossier); the child dossiers as a linked list
+  // documents backing a fact hang on its dossier); the child dossiers as a linked list, first on the page (another
+  // module may add its own list to LINKED.dossier — e.g. an app's parts with a `dossier` relation — so never assign)
   for (const ek of ['dossier_fact', 'dossier_key', 'dossier_event']) if (!NO_DOCS.includes(ek)) NO_DOCS.push(ek);
-  LINKED.dossier = [['dossier', 'parent', dt('children'), ['slug', 'kind', 'facts']]];
+  (LINKED.dossier ||= []).unshift(['dossier', 'parent', dt('children'), ['slug', 'kind', 'facts']]);
 
   // bar buttons: dossiers ↔ facts, facts ↔ keys
   const jump = (ek, title) => doorBtn(ek, 'data-dossier', title);
@@ -74,10 +79,33 @@
       hist ? dt('hide_history') : `${dt('history')} · ${dt('ended', { n: p.ended })}`)));
     box.replaceChildren(...kids);
   }
+  // door rows. Runs after openDetailPanel has pushed the record entry (detailTop is called before that), and only
+  // while that record is still the one shown. The record entry must not survive: closeDetail turns it into the list
+  // address, history.back() drops that duplicate, and only then the target opens — as the kernel's nav does it
+  // (selectEntity pushes the one `#e=<key>&v=<view>` entry), so Back from the target is the list, in one step.
+  // Landing on a record address (the door was opened by a direct link) replaces it with the list, so Back never
+  // re-enters the door.
+  function openDoor(id, to) {
+    setTimeout(() => {
+      if (S.detail?.entity !== 'dossier' || S.detail.id !== id) return;
+      const list = baseHash(), pushed = !!history.state?.zwd;
+      const go = () => {
+        if (/(^#|&)row=/.test(location.hash)) history.replaceState(null, '', list);
+        const q = new URLSearchParams(to.slice(1)), ek = q.get('e');
+        if (ek && ENT(ek)) { S.review = false; selectEntity(ek, +q.get('v') || null); } else location.hash = to.slice(1);
+      };
+      closeDetail();
+      if (!pushed) { go(); return; }
+      addEventListener('popstate', go, { once: true });
+      history.back();
+    }, 0);
+  }
   zw.registerModule({
     id: 'dossier',
     detailTop: (ek, d, id) => {
       if (ek !== 'dossier') return null;
+      const to = (d.values?.opens || '').trim();
+      if (to.startsWith('#') && !detailWin()) { openDoor(id, to); return null; }
       const box = h('div', { class: 'dossier-page', 'data-dossier-page': String(id), style: 'margin:.5em 0 1em' });
       fill(box, id);
       return box;

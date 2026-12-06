@@ -16,7 +16,7 @@
 //! Dossiers: `slug` is derived from the name when not given (`a-z0-9-`), unique (column constraint) and immutable
 //! after create; `parent` may not form a cycle; the page (`note_md`) may not carry a card number.
 //! Events (`dossier_event`, ADR 0031): `at` defaults to today; title and body obey the no-secrets rule.
-//! Keys: `key` is snake_case and immutable (the export's block ids hang off it); `section` is one of the six.
+//! Keys: `key` is snake_case and immutable (the export's block ids hang off it); `section` is one of [`SECTIONS`].
 
 use crate::{DOSSIER, EVENT, FACT, KEY, Lang, SECTIONS, today};
 use anyhow::{Result, bail, ensure};
