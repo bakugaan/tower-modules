@@ -5,8 +5,9 @@
 //! private one (English UI, everything else). Both get the module id `dossier` and their own `dossier*` tables in
 //! their own DB — no dossier exists in both apps, nothing syncs.
 //!
-//! - Entity `dossier` (main surface): `name`, `slug` (unique, immutable), `kind`, `parent` (no cycles), the page
-//!   (`note_md`), documents + images through the kernel `documents` table.
+//! - Entity `dossier` (main surface): `name`, `slug` (unique, immutable), `kind`, `parent` (no cycles), `opens`
+//!   (ADR 0043: an internal address such as `#e=parts` — a plain click on the row opens it instead of the record),
+//!   the page (`note_md`), documents + images through the kernel `documents` table.
 //! - Entity `dossier_fact` (second entity, ADR 0025 §4): one dated value of one key — `valid_to` empty = current.
 //! - Entity `dossier_key`: the fixed key vocabulary (seeded insert-if-missing; a fact can only use a key from here).
 //! - One WriteHook [`rules::DossierRules`] holds every rule (close-on-replace, unknown key, secrets, slug, cycles).
@@ -40,6 +41,7 @@ pub const IMPORT_ACTOR: &str = "dossier:import";
 pub const MIGRATIONS: &[Migration] = &[
     Migration { name: "001_init", sql: include_str!("../migrations/001_init.sql") },
     Migration { name: "002_events", sql: include_str!("../migrations/002_events.sql") },
+    Migration { name: "003_opens", sql: include_str!("../migrations/003_opens.sql") },
 ];
 
 /// Dossier kinds (Select options, in this order).
@@ -51,6 +53,7 @@ pub const SECTIONS: &[(&str, &str, &str)] = &[
     ("address", "Addresses", "Adressen"),
     ("banking", "Banking", "Bank"),
     ("contact", "Contact", "Kontakt"),
+    ("network", "Network", "Netzwerk"),
     ("other", "Other", "Sonstiges"),
 ];
 /// Value kinds of a key.
@@ -97,6 +100,9 @@ pub const KEYS: &[KeyDef] = &[
     k("email", "E-mail", "E-Mail", "contact", "email", true),
     k("phone", "Phone", "Telefon", "contact", "phone", true),
     k("website", "Website", "Webseite", "contact", "url", false),
+    // ADR 0043: a place carries only what a person needs; routers, APs, IPs live in `parts` rows
+    k("wifi_ssid", "Wi-Fi name", "WLAN-Name", "network", "text", true),
+    k("internet", "Internet line", "Internetanschluss", "network", "text", false),
     k("birthday", "Birthday", "Geburtstag", "other", "date", false),
     k("insurance_number", "Insurance number", "Versicherungsnummer", "other", "text", false),
     k("contract_number", "Contract number", "Vertragsnummer", "other", "text", true),
@@ -185,6 +191,7 @@ fn build_entities(lang: Lang) -> Vec<Entity> {
                 ic("🔗", col("slug", t("Kürzel", "Slug"), Text)),
                 col("kind", t("Art", "Kind"), Select),
                 rel_fk("parent", t("Übergeordnet", "Parent"), "parent_row", dossier_t),
+                col("opens", t("Öffnet", "Opens"), Url),
                 rel_ro("children", t("Untergeordnet", "Children"), dossier_t, "SELECT x.id FROM dossier x WHERE x.parent_row = t.id AND x.deleted_at IS NULL"),
                 formula(
                     "facts",
@@ -308,7 +315,7 @@ pub fn seed(c: &Connection, lang: Lang) -> anyhow::Result<()> {
     for (i, k) in KINDS.iter().enumerate() {
         opt(DOSSIER, "kind", k, kind_colors[i], i)?;
     }
-    let sec_colors = ["purple", "red", "blue", "green", "orange", "gray"];
+    let sec_colors = ["purple", "red", "blue", "green", "orange", "pink", "gray"];
     for (i, s) in SECTIONS.iter().enumerate() {
         opt(KEY, "section", s.0, sec_colors[i], i)?;
     }
@@ -482,7 +489,7 @@ mod tests {
                 Ok(s.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
             })
             .unwrap();
-        assert_eq!(multi, vec!["iban", "card_last4", "email", "phone", "contract_number"]);
+        assert_eq!(multi, vec!["iban", "card_last4", "email", "phone", "wifi_ssid", "contract_number"]);
         let m = DossierModule::new(DossierInstance::private());
         let names: Vec<_> = m.mcp_tools().iter().map(|t| t.name).collect();
         assert_eq!(names, vec!["dossier", "fact", "fact_set", "dossier_attach", "dossier_event"]);
@@ -498,5 +505,51 @@ mod tests {
         assert_eq!(de[1].field("valid_from").unwrap().label, "Gültig ab");
         assert_eq!(entities(Lang::En)[1].field("valid_from").unwrap().label, "Valid from");
         assert_eq!(default_views(Lang::De).len(), 8);
+    }
+
+    /// ADR 0043 on a live DB from before 003: the column arrives, the `network` section option and its two keys are
+    /// seeded exactly once, and no key or option that was already there is duplicated or changed.
+    #[test]
+    fn opens_migration_and_network_keys_on_an_older_db() {
+        let t = testutil::db();
+        let count = |sql: &str| t.db.read(|c| Ok(c.query_row(sql, [], |r| r.get::<_, i64>(0))?)).unwrap();
+        // fresh DB: column + section + keys
+        assert_eq!(count("SELECT COUNT(*) FROM pragma_table_info('dossier') WHERE name = 'opens'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM dossier_key WHERE section = 'network'"), 2);
+        // turn it into a DB as it was before 003 (seeded by the old code), then reopen with the new code
+        t.db.write(|c| {
+            c.execute_batch(
+                "ALTER TABLE dossier DROP COLUMN opens;
+                 DELETE FROM _migrations WHERE module = 'dossier' AND name = '003_opens';
+                 DELETE FROM dossier_key WHERE key IN ('wifi_ssid', 'internet');
+                 DELETE FROM prop_options WHERE entity = 'dossier_key' AND field = 'section' AND name = 'network';
+                 UPDATE dossier_key SET label = 'Mine' WHERE key = 'birthday';",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let before = count("SELECT COUNT(*) FROM dossier_key");
+        let path = t.dir.join("t.db");
+        let db = tower_core::Db::open(&path).unwrap();
+        let n = |sql: &str| db.read(|c| Ok(c.query_row(sql, [], |r| r.get::<_, i64>(0))?)).unwrap();
+        assert_eq!(n("SELECT COUNT(*) FROM pragma_table_info('dossier') WHERE name = 'opens'"), 1);
+        assert_eq!(n("SELECT COUNT(*) FROM dossier_key"), before + 2);
+        assert_eq!(n("SELECT COUNT(*) FROM dossier_key WHERE key = 'wifi_ssid' AND section = 'network' AND multi = 1"), 1);
+        assert_eq!(n("SELECT COUNT(*) FROM dossier_key WHERE key = 'internet' AND section = 'network' AND multi = 0"), 1);
+        assert_eq!(n("SELECT COUNT(*) FROM prop_options WHERE entity = 'dossier_key' AND field = 'section' AND name = 'network'"), 1);
+        assert_eq!(n("SELECT COUNT(*) FROM dossier_key WHERE key = 'birthday' AND label = 'Mine'"), 1, "a hand-edited label survives");
+        // a re-run seeds nothing twice
+        db.write(|c| seed(c, Lang::En)).unwrap();
+        assert_eq!(n("SELECT COUNT(*) FROM dossier_key"), before + 2);
+        assert_eq!(n("SELECT COUNT(*) FROM prop_options WHERE entity = 'dossier_key' AND field = 'section'"), SECTIONS.len() as i64);
+        // the column is a plain field: the kernel write door stores an address on a dossier
+        let mut ch = serde_json::Map::new();
+        ch.insert("name".into(), json!("Hardware"));
+        ch.insert("kind".into(), json!("device"));
+        ch.insert("opens".into(), json!("#e=parts"));
+        let (id, _) = db.write(|c| tower_core::write::create(c, "test", DOSSIER, &ch)).unwrap();
+        let row = db.read(|c| tower_core::query::get_row(c, &entities(Lang::En)[0], id)).unwrap().unwrap();
+        assert_eq!(row["values"]["opens"], "#e=parts");
+        assert_eq!(row["values"]["slug"], "hardware");
     }
 }
