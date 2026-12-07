@@ -1,0 +1,8 @@
+[package]
+name = "modlab-embed"
+edition.workspace = true
+version.workspace = true
+description = "Build helper of mod-modlab (ADR 0044): embeds an app's experiments/ folder into $OUT_DIR/assets.rs — used as [build-dependencies] by every experiments crate"
+
+# No dependencies on purpose: it runs in build scripts.
+[dependencies]
