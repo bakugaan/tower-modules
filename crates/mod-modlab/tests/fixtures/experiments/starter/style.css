@@ -1,0 +1,8 @@
+/* Wrapped by the shell in @scope ([data-modlab="starter"]): these rules reach nothing outside the experiment. */
+.st { display: grid; gap: 12px; padding: 16px; max-width: 640px; }
+.st-lead { margin: 0; display: flex; align-items: center; gap: 8px; }
+.st-icon { width: 20px; height: 20px; background: currentColor; mask: center / contain no-repeat; }
+.st-row { display: flex; align-items: center; gap: 12px; }
+.st-count, .st-ping, .st-ticks { font-variant-numeric: tabular-nums; color: var(--ink-2); }
+/* Proof of the scope: every button INSIDE the experiment gets a red outline, a kernel button never does. */
+button { outline: 2px solid red; }

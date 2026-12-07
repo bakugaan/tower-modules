@@ -1,0 +1,7 @@
+# Test fixture of mod-modlab: a copy of TriebWerk's starter experiment (crates/tw-modlab/experiments/starter). The apps copy their own starter, not this one.
+title = "Starter"
+summary = "Copy source for new experiments: a counter kept in the KV store, a backend ping, scoped CSS and a cleanup."
+status = "parked"
+created = "2026-12-05"
+plan = "_plans/2026-12-05_triebwerk-modlab.md"
+# isolate = "shadow"   # own shadow root with /app.css inside, instead of the default @scope wrapper
