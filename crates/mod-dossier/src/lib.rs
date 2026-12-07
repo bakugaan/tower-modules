@@ -42,6 +42,14 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { name: "001_init", sql: include_str!("../migrations/001_init.sql") },
     Migration { name: "002_events", sql: include_str!("../migrations/002_events.sql") },
     Migration { name: "003_opens", sql: include_str!("../migrations/003_opens.sql") },
+    Migration { name: "004_images", sql: include_str!("../migrations/004_images.sql") },
+];
+
+/// Migrations that read kernel tables (`documents`, `files`): `tower_core::migrate` runs module migrations BEFORE
+/// the kernel baseline, so on a fresh DB these would fail there. They run once from `seed`, which comes after it,
+/// recorded in `_migrations` like any other.
+const AFTER_KERNEL: &[Migration] = &[
+    Migration { name: "004b_images_backfill", sql: include_str!("../migrations/004b_images_backfill.sql") },
 ];
 
 /// Dossier kinds (Select options, in this order).
@@ -205,13 +213,13 @@ fn build_entities(lang: Lang) -> Vec<Entity> {
                     "cover",
                     t("Bild", "Image"),
                     Image,
-                    "SELECT f.sha256 || '.' || f.ext FROM documents d JOIN files f ON f.id = d.file_id WHERE d.entity = 'dossier' AND d.row_id = t.id AND d.deleted_at IS NULL AND lower(f.ext) IN ('jpg', 'jpeg', 'png', 'webp') ORDER BY d.position, d.id LIMIT 1",
+                    "SELECT f.sha256 || '.' || f.ext FROM dossier_images di JOIN files f ON f.id = di.file_id WHERE di.dossier_id = t.id AND f.width IS NOT NULL ORDER BY di.position, di.id LIMIT 1",
                 ),
                 col("created", t("Erstellt", "Created"), Created),
                 col("edited", t("Bearbeitet", "Edited"), Edited),
             ],
-            has_images: false,
-            image_table: None,
+            has_images: true,
+            image_table: Some(("dossier_images", "dossier_id")),
             searchable: true,
             tool_args: &["entity"],
             tip_fields: &[],
@@ -391,6 +399,7 @@ impl Module for DossierModule {
         MIGRATIONS
     }
     fn seed(&self, c: &Connection) -> anyhow::Result<()> {
+        tower_core::migrate_module(c, ID, AFTER_KERNEL)?;
         seed(c, self.inst.lang)
     }
     fn write_hooks(&self) -> Vec<Arc<dyn WriteHook>> {
@@ -551,5 +560,46 @@ mod tests {
         let row = db.read(|c| tower_core::query::get_row(c, &entities(Lang::En)[0], id)).unwrap().unwrap();
         assert_eq!(row["values"]["opens"], "#e=parts");
         assert_eq!(row["values"]["slug"], "hardware");
+    }
+
+    #[test]
+    fn images_backfill_keeps_the_gallery_cover_once() {
+        let t = testutil::db();
+        // a DB from before 004: dossier covers came from the first decodable image document
+        t.db.write(|c| {
+            c.execute_batch(
+                "DROP TABLE dossier_images;
+                 DELETE FROM _migrations WHERE module = 'dossier' AND name IN ('004_images', '004b_images_backfill');
+                 INSERT INTO dossier (id, created_at, updated_at, name, slug) VALUES (1, 'x', 'x', 'A', 'a'), (2, 'x', 'x', 'B', 'b'), (3, 'x', 'x', 'C', 'c');
+                 INSERT INTO files (id, sha256, ext, mime, bytes, width, created_at) VALUES
+                   (1, 's1', 'pdf', 'application/pdf', 1, NULL, 'x'), (2, 's2', 'jpg', 'image/jpeg', 1, NULL, 'x'),
+                   (3, 's3', 'jpg', 'image/jpeg', 1, 10, 'x'), (4, 's4', 'png', 'image/png', 1, 10, 'x');
+                 INSERT INTO documents (entity, row_id, file_id, name, position, created_at) VALUES
+                   ('dossier', 1, 1, 'scan.pdf', 0, 'x'), ('dossier', 1, 2, 'broken.jpg', 1, 'x'),
+                   ('dossier', 1, 3, 'photo.jpg', 2, 'x'), ('dossier', 1, 4, 'later.png', 3, 'x');
+                 INSERT INTO documents (entity, row_id, file_id, name, position, created_at, deleted_at) VALUES ('dossier', 2, 4, 'gone.png', 0, 'x', 'x');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let path = t.dir.join("t.db");
+        let imgs = |db: &tower_core::Db| {
+            db.read(|c| {
+                let mut s = c.prepare("SELECT dossier_id, file_id, position FROM dossier_images ORDER BY id")?;
+                Ok(s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap()
+        };
+        let db = tower_core::Db::open(&path).unwrap();
+        // A: the first decodable image (not the PDF, not the undecodable jpg); B: only a trashed one; C: none
+        assert_eq!(imgs(&db), vec![(1, 3, 0)]);
+        let row = db.read(|c| tower_core::query::get_row(c, &entities(Lang::En)[0], 1)).unwrap().unwrap();
+        assert_eq!(row["values"]["cover"], "s3.jpg");
+        assert_eq!(db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM documents WHERE row_id = 1 AND deleted_at IS NULL", [], |r| r.get::<_, i64>(0))?)).unwrap(), 4, "documents stay");
+        // the backfill ran once: removing the picture and reopening does not bring it back
+        db.write(|c| Ok(c.execute("DELETE FROM dossier_images", [])?)).unwrap();
+        drop(db);
+        let db = tower_core::Db::open(&path).unwrap();
+        assert!(imgs(&db).is_empty());
     }
 }
