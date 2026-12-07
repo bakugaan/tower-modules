@@ -205,7 +205,7 @@ fn build_entities(lang: Lang) -> Vec<Entity> {
                     "cover",
                     t("Bild", "Image"),
                     Image,
-                    "SELECT f.sha256 || '.' || f.ext FROM documents d JOIN files f ON f.id = d.file_id WHERE d.entity = 'dossier' AND d.row_id = t.id AND d.deleted_at IS NULL AND lower(f.ext) IN ('jpg', 'jpeg', 'png', 'webp') ORDER BY d.position, d.id LIMIT 1",
+                    "SELECT f.sha256 || '.' || f.ext FROM documents d JOIN files f ON f.id = d.file_id WHERE d.entity = 'dossier' AND d.row_id = t.id AND d.deleted_at IS NULL AND lower(f.ext) IN ('jpg', 'jpeg', 'png', 'webp') AND f.width IS NOT NULL ORDER BY d.position, d.id LIMIT 1",
                 ),
                 col("created", t("Erstellt", "Created"), Created),
                 col("edited", t("Bearbeitet", "Edited"), Edited),
