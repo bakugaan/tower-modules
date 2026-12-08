@@ -50,7 +50,7 @@ Slug = folder name, `^[a-z][a-z0-9-]{1,40}$`.
 
 | File | |
 |---|---|
-| `experiment.toml` | required: `title`, `summary`, `status = "active" \| "parked"`, `created = "YYYY-MM-DD"`, optional `plan = "_plans/…"`, optional `isolate = "scope" \| "shadow"` (default `scope`). Unknown keys are refused. Title and summary in the app's language. |
+| `experiment.toml` | required: `title`, `summary`, `status = "active" \| "parked"`, `created = "YYYY-MM-DD"`, optional `plan = "@triebwerk/plans:<id>"` (the plan's pipette token; shown as text), optional `isolate = "scope" \| "shadow"` (default `scope`). Unknown keys are refused. Title and summary in the app's language. |
 | `icon.svg` / `icon.png` | optional, square: the tile. An SVG is painted in the theme's text colour (CSS mask), so draw it with one colour (`currentColor`); a PNG keeps its colours. None → a two-letter monogram of the title. |
 | `index.html` | markup put into the experiment's root. Inline scripts never run (CSP). The root fills the page below the bar and scrolls itself (`position: absolute; inset: 0; overflow: auto`): lay content out top-down, no own page scroll box needed. |
 | `style.css` | scoped to the root (below). No `@import` (it cannot sit inside `@scope`). |
