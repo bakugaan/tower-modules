@@ -268,7 +268,7 @@ function mlRenderQueue(body) {
       x.state === 'error' ? h('button', { class: 'btn sm', onclick: () => mlAct(x.id, 'ready', body) }, mt('c.rearm')) : null,
       x.state === 'ready' ? h('button', { class: 'btn sm', onclick: () => mlAct(x.id, 'error', body) }, mt('c.block')) : null,
       h('button', { class: 'btn sm danger', onclick: async () => { if (await ask(mt('c.remove_q', { id: x.id }), mt('c.remove'))) mlAct(x.id, 'remove', body); } }, mt('c.remove'))));
-    const row = h('tr', { style: x.state === 'ready' ? 'cursor:pointer' : '' }, mlTd(cb), mlTd(x.name || '—', h('div', { class: 'muted mono', style: 'font-size:var(--fs-xs)' }, x.id)),
+    const row = h('tr', { style: x.state === 'ready' ? 'cursor:pointer' : '', 'data-q': qPay({ k: 'token', t: `@${M.app?.name || ''}/mail:${x.id}` }) }, mlTd(cb), mlTd(x.name || '—', h('div', { class: 'muted mono', style: 'font-size:var(--fs-xs)' }, x.id)),
       mlTd(x.to_email, x.cc ? h('div', { class: 'muted', style: 'font-size:var(--fs-xs)' }, `cc ${x.cc}`) : null, x.bcc ? h('div', { class: 'muted', style: 'font-size:var(--fs-xs)' }, `bcc ${x.bcc}`) : null),
       mlTd(x.preview_subject || h('span', { class: 'muted' }, '—'), (x.attachments || []).length ? h('div', { class: 'muted', style: 'font-size:var(--fs-xs)' }, `📎 ${x.attachments.map(a => a.filename).join(', ')}`) : null),
       mlTd(x.identity || ''), stateCell, acts);

@@ -829,7 +829,8 @@
       if (acts.length) info.push(h('div', { class: 'lab-tacts' }, ...acts));
       if (dls.length) info.push(h('div', { class: 'lab-tacts' }, ...dls));
       kids.push(h('div', { class: 'lab-tinfo' }, ...info));
-      const t = h('div', { class: 'lab-tile ' + run.status + (st.selected === run.run_id ? ' sel' : '') }, ...kids);
+      // pipette (Q): `@zwerk/lab_run:<id>` → MCP lab_run {run_id}
+      const t = h('div', { class: 'lab-tile ' + run.status + (st.selected === run.run_id ? ' sel' : ''), 'data-q': qPay({ k: 'token', t: '@' + (M.app?.name || 'zwerk') + '/lab_run:' + run.run_id }) }, ...kids);
       if (run.status === 'done') t.onclick = () => { st.selected = run.run_id; paintStage(); paintQueue(); };
       return t;
     }
