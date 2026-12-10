@@ -245,7 +245,9 @@ pub fn model_lease(ttl_s: u64, env: LabEnv) -> tower_queue::NewLease {
         // wait=100 stays under the daemon's 120 s hook timeout
         hook: Some(tower_queue::Hook { url: format!("{}/_gate/unload?wait=100", gate_base(env)), method: "POST".into(), body: Some(json!({})), drop_on_ok: true }),
         priority: 1,
-        ..Default::default()
+        wait_s: None,
+        // the Jobs table: where it came from and what it stands for
+        meta: Some(json!({ "origin": ORIGIN, "title": "local LLM loaded (Image Lab proxy lease)" })),
     }
 }
 
@@ -1917,6 +1919,7 @@ mod tests {
         let items = fake.q_items();
         let lease = items.iter().find(|i| i.kind == tower_queue::Kind::Lease).expect("proxy lease");
         assert_eq!(lease.holder.as_deref(), Some(MODEL_HOLDER));
+        assert_eq!(lease.meta.as_ref().and_then(|m| m["origin"].as_str()), Some(ORIGIN), "the proxy lease names its source too");
         assert!(lease.hook.as_ref().unwrap().url.ends_with("/_gate/unload?wait=100"));
         assert_eq!((lease.state, lease.reason.as_deref()), (tower_queue::State::Done, Some("released by hook")));
         let _ = std::fs::remove_dir_all(&dir);
