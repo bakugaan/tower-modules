@@ -1,19 +1,19 @@
 //! The lab worker: one background task that feeds ComfyUI exactly one job at a time.
 //!
-//! Plan step 5 (chunk C3): the loop hands the GPU over from Strata (POST /unload), checks a RAM
-//! guard, starts `zwerk-comfyui.service`, uploads the source picture, builds the graph, submits
-//! `/prompt`, polls `/history` every second, and copies the output bytes verbatim to
-//! `<data>/lab/runs/<run_id>/out.png`. After 15 idle minutes the unit is stopped again.
+//! Plan step 5 (chunk C3): the loop hands the GPU over from the local chat model (gate
+//! `POST /_gate/unload`), checks a RAM guard, starts `zwerk-comfyui.service`, uploads the source
+//! picture, builds the graph, submits `/prompt`, polls `/history` every second, and copies the output
+//! bytes verbatim to `<data>/lab/runs/<run_id>/out.png`. After 15 idle minutes the unit is stopped again.
 //!
 //! Every side effect (HTTP, systemctl, /proc/meminfo, sleeping) goes through the [`Engine`] trait so
 //! the loop logic is unit-testable against a `FakeEngine` over a temp DB. The real implementation is
 //! [`LiveEngine`] — loopback only (127.0.0.1), never remote.
 //!
-//! Measured reality this must survive (2026-11-10): Strata reloads itself ~10 s after an unload
-//! (Hindsight keeps calling it), and its before_load hook stops the ComfyUI unit — so between unload
-//! and /prompt the RAM guard may fire, and mid-job the unit can vanish (→ one re-queue). A finished
-//! job's output must be fetched from /view immediately: after /history reports success the unit has
-//! only ~6 s left.
+//! Measured reality this must survive (2026-11-10): the local model reloads ~10 s after an unload
+//! (Hindsight keeps calling it through the gate), and the gate's before_load hook stops the ComfyUI
+//! unit — so between unload and /prompt the RAM guard may fire, and mid-job the unit can vanish (→ one
+//! re-queue). A finished job's output must be fetched from /view immediately: after /history reports
+//! success the unit has only ~6 s left.
 //!
 //! Cancellation: the HTTP route marks a running row `cancelled` and POSTs /interrupt itself; the
 //! worker notices the row left `running` on its next poll and simply moves on without writing done.
@@ -21,12 +21,12 @@
 //!
 //! Queue mode (`ZWERK_LAB_QUEUE=on`, plan tower-queue step 6): each run is one job at the machine-wide
 //! admission daemon `tower-queued` (contract `platform/queue-contract.md`). The worker enqueues the
-//! run's needs (gpu0 + ram + lane `comfy`), waits for the grant, runs, renews the job while running and
-//! reports step-done. Strata is handed off by the daemon: while Strata is loaded the worker registers a
-//! proxy lease for it (holder `strata@zwerk-lab`, lane `comfy`, release hook `POST /unload`,
-//! `drop_on_ok`), so the daemon's hook replaces the worker's own up-front unload. Strata's own
-//! before_load hook is untouched (step 8). The post-grant RAM guard stays as the net for Strata's
-//! ~10 s self-reload window until Strata queues itself. Daemon unreachable ⇒ today's path.
+//! run's needs (gpu0 + ram + lanes `gpu` + `llm`, meta origin `image-lab`), waits for the grant, runs,
+//! renews the job while running and reports step-done. The local model is handed off by the daemon: while
+//! it is loaded the worker registers a proxy lease for it (holder `model@zwerk-lab`, lane `gpu`, release hook
+//! `POST /_gate/unload`, `drop_on_ok`), so the daemon's hook replaces the worker's own up-front unload. The gate's own
+//! before_load hook is untouched (step 8). The post-grant RAM guard stays as the net for the model's
+//! ~10 s reload window until the model queues itself. Daemon unreachable ⇒ today's path.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -42,38 +42,41 @@ use tower_core::{Db, now};
 use tower_files::Store;
 
 use crate::graph::{Job, build_graph};
+use crate::tools::LabBackend;
+use crate::{LabEnv, LabInstance};
 
 /// The systemd unit hosting ComfyUI (user unit, managed via `systemctl --user`).
 pub const UNIT: &str = "zwerk-comfyui.service";
 
-/// The unit actually driven: [`UNIT`], overridable for sandbox tests only (`ZWERK_LAB_UNIT`).
-pub fn unit() -> String {
-    std::env::var("ZWERK_LAB_UNIT").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| UNIT.into())
+/// The unit actually driven: [`UNIT`], overridable per instance (`<PREFIX>_LAB_UNIT`) for sandbox tests.
+pub fn unit(env: LabEnv) -> String {
+    env.var("LAB_UNIT").filter(|s| !s.is_empty()).unwrap_or_else(|| UNIT.into())
 }
 
-/// Queue mode switch (ZWERK_LAB_QUEUE=on in zwerk.service's env).
-pub fn queue_on() -> bool {
-    std::env::var("ZWERK_LAB_QUEUE").is_ok_and(|v| v == "on")
+/// Queue mode switch (`<PREFIX>_LAB_QUEUE=on` in the app's service env).
+pub fn queue_on(env: LabEnv) -> bool {
+    env.on("LAB_QUEUE")
 }
 
-/// Base URL of the queue daemon (`TOWER_QUEUE_URL`, default 127.0.0.1:8799).
+/// Base URL of the queue daemon (`TOWER_QUEUE_URL`, default 127.0.0.1:8799) — shared by every app.
 pub fn queue_base() -> String {
     std::env::var("TOWER_QUEUE_URL").unwrap_or_else(|_| tower_queue::DEFAULT_URL.into())
 }
 
-/// ComfyUI base (loopback). Overridable for tests only.
-pub fn comfy_base() -> String {
-    std::env::var("ZWERK_LAB_COMFY").unwrap_or_else(|_| "http://127.0.0.1:8188".into())
+/// ComfyUI base (loopback). Overridable per instance (`<PREFIX>_LAB_COMFY`).
+pub fn comfy_base(env: LabEnv) -> String {
+    env.var("LAB_COMFY").unwrap_or_else(|| "http://127.0.0.1:8188".into())
 }
 
-/// Strata (the local chat model) base. Overridable for tests only.
-pub fn strata_base() -> String {
-    std::env::var("ZWERK_LAB_STRATA").unwrap_or_else(|_| "http://127.0.0.1:8080".into())
+/// Base of the model gate (tw-gate, ADR 0038) in front of the local chat model — the one place that
+/// knows which engine runs. Overridable per instance (`<PREFIX>_LAB_GATE`).
+pub fn gate_base(env: LabEnv) -> String {
+    env.var("LAB_GATE").unwrap_or_else(|| "http://127.0.0.1:8080".into())
 }
 
-/// Is the engine feature switched on for this process? (ZWERK_LAB=on in zwerk.service's env.)
-pub fn enabled() -> bool {
-    std::env::var("ZWERK_LAB").is_ok_and(|v| v == "on")
+/// Is the engine feature switched on for this instance? (`<PREFIX>_LAB=on` in the app's service env.)
+pub fn enabled(env: LabEnv) -> bool {
+    env.on("LAB")
 }
 
 /// All loop timings in one place. Production = [`Config::live`]; tests use millisecond values so the
@@ -83,7 +86,7 @@ pub struct Config {
     /// How often the worker polls the DB for the next pending row.
     pub poll: Duration,
     /// How often /history is polled while a job runs (1 s: if the unit dies right after the job
-    /// finished, Strata's reload hook only leaves ~6 s to fetch the output from /view).
+    /// finished, the gate's before_load hook only leaves ~6 s to fetch the output from /view).
     pub history_poll: Duration,
     /// Hard wall-clock limit from POST /prompt to a settled /history.
     pub job_timeout: Duration,
@@ -97,20 +100,22 @@ pub struct Config {
     pub max_ram_retries: u32,
     /// MemAvailable floor in GB.
     pub min_ram_gb: f64,
-    /// Queue mode: admission through tower-queued instead of the own Strata unload.
+    /// Queue mode: admission through tower-queued instead of the own model unload.
     pub queue: bool,
     /// One long-poll at the daemon (`/jobs/{id}/wait` timeout); cancel/heartbeat are checked between.
     pub queue_wait: Duration,
     /// Give up waiting for a grant after this long (row errors).
     pub queue_max_wait: Duration,
-    /// Renew interval of a running job (and of the Strata proxy lease while waiting).
+    /// Renew interval of a running job (and of the model proxy lease while waiting).
     pub queue_renew: Duration,
     /// Running-step TTL sent with the job; renewals keep it alive.
     pub queue_ttl_s: u64,
+    /// This instance's env switches (ADR 0026 §5) — read once here, carried through the loop.
+    pub env: LabEnv,
 }
 
 impl Config {
-    pub fn live() -> Self {
+    pub fn live(env: LabEnv) -> Self {
         Config {
             poll: Duration::from_secs(2),
             history_poll: Duration::from_secs(1),
@@ -119,13 +124,14 @@ impl Config {
             idle_stop: Duration::from_secs(15 * 60),
             retry_backoff: Duration::from_secs(30),
             max_ram_retries: 3,
-            // sandbox tests only: ZWERK_LAB_MIN_RAM_GB (the live value is 36)
-            min_ram_gb: std::env::var("ZWERK_LAB_MIN_RAM_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(36.0),
-            queue: queue_on(),
+            // sandbox tests only: <PREFIX>_LAB_MIN_RAM_GB (the live value is 36)
+            min_ram_gb: env.var("LAB_MIN_RAM_GB").and_then(|v| v.parse().ok()).unwrap_or(36.0),
+            queue: queue_on(env),
             queue_wait: Duration::from_secs(5),
             queue_max_wait: Duration::from_secs(30 * 60),
             queue_renew: Duration::from_secs(20),
             queue_ttl_s: 120,
+            env,
         }
     }
 }
@@ -137,14 +143,22 @@ impl Config {
 pub const NEED_GPU0_MIB: u64 = 14_000;
 /// ram claim: 32 GiB + the daemon's 4 GiB ram margin = today's 36 GB MemAvailable guard.
 pub const NEED_RAM_MIB: u64 = 32_768;
-pub const LANE: &str = "comfy";
-/// Holder name of the proxy lease the worker registers for an already loaded Strata.
-pub const STRATA_HOLDER: &str = "strata@zwerk-lab";
+/// The GPU lock (queue lane, `resources.toml`): held by whoever has weights in VRAM — the loaded local chat
+/// model (its lease) or a running Image Lab step.
+pub const LANE: &str = "gpu";
+/// The local chat model's turn lock (ADR 0038): a model session holds it while it works, so a run waits for
+/// the session's hold to end instead of unloading the model in the middle of it.
+pub const MODEL_LANE: &str = "llm";
+/// `meta.origin` of the worker's queue items (the Jobs table's Origin column).
+pub const ORIGIN: &str = "image-lab";
+/// Holder name of the proxy lease the worker registers for an already loaded local model.
+pub const MODEL_HOLDER: &str = "model@zwerk-lab";
 
-/// The run's step needs. A warm engine (unit already up) claims only the lane: its VRAM/RAM are
-/// already in use, and nvidia-smi cannot tell whose, so a device claim would never pass the reality check.
+/// The run's step needs: lanes `gpu` + `llm`. A warm engine (unit already up) claims only the lanes:
+/// its VRAM/RAM are already in use, and nvidia-smi cannot tell whose, so a device claim would never pass
+/// the reality check.
 pub fn job_needs(warm: bool) -> tower_queue::Needs {
-    let mut n = tower_queue::Needs { lanes: vec![LANE.into()], ..Default::default() };
+    let mut n = tower_queue::Needs { lanes: vec![LANE.into(), MODEL_LANE.into()], ..Default::default() };
     if !warm {
         n.devices.insert("gpu0".into(), NEED_GPU0_MIB);
         n.devices.insert("ram".into(), NEED_RAM_MIB);
@@ -166,7 +180,7 @@ pub enum Admit {
     Fallback(String),
     /// the row left `running` while waiting (cancelled by the user).
     Cancelled,
-    /// Strata answered the release hook with 503.
+    /// The gate answered the release hook with 503 (the unload failed).
     Hung,
     /// no grant (timeout, job failed at the daemon) — the row errors with this text.
     Failed(String),
@@ -212,42 +226,44 @@ fn unreachable_q<T: Send + 'static>() -> DynFuture<QRes<T>> {
     Box::pin(async { Err(QErr::Unreachable("no queue in this engine".into())) })
 }
 
-/// Best-effort release of the Strata proxy lease (it may already be dropped by its hook).
+/// Best-effort release of the model proxy lease (it may already be dropped by its hook).
 async fn drop_lease(engine: &Arc<dyn Engine>, lease: Option<u64>) {
     if let Some(l) = lease {
         let _ = engine.q_release(l).await;
     }
 }
 
-/// The proxy lease for a loaded Strata: lane `comfy`, hook = Strata /unload (drops on 2xx). Priority 1
-/// puts it ahead of the waiting run, so a re-armed lease (Strata reloaded while the run still waits) is
-/// admitted at once and its hook fires for the run again. It claims no device: Strata's memory is real
+/// The proxy lease for a loaded local model: lane `gpu`, hook = gate /_gate/unload (drops on 2xx).
+/// Priority 1 puts it ahead of the waiting run, so a re-armed lease (model reloaded while the run still
+/// waits) is admitted at once and its hook fires for the run again. It claims no device: the model's memory is real
 /// usage the daemon already sees via nvidia-smi / MemAvailable.
-pub fn strata_lease(ttl_s: u64) -> tower_queue::NewLease {
+pub fn model_lease(ttl_s: u64, env: LabEnv) -> tower_queue::NewLease {
     tower_queue::NewLease {
-        holder: STRATA_HOLDER.into(),
+        holder: MODEL_HOLDER.into(),
         needs: tower_queue::Needs { lanes: vec![LANE.into()], ..Default::default() },
         ttl_s: Some(ttl_s),
         // wait=100 stays under the daemon's 120 s hook timeout
-        hook: Some(tower_queue::Hook { url: format!("{}/unload?wait=100", strata_base()), method: "POST".into(), body: Some(json!({})), drop_on_ok: true }),
+        hook: Some(tower_queue::Hook { url: format!("{}/_gate/unload?wait=100", gate_base(env)), method: "POST".into(), body: Some(json!({})), drop_on_ok: true }),
         priority: 1,
         wait_s: None,
+        // the Jobs table: where it came from and what it stands for
+        meta: Some(json!({ "origin": ORIGIN, "title": "local LLM loaded (Image Lab proxy lease)" })),
     }
 }
 
-/// Queue admission for one run: proxy lease for a loaded Strata (its hook = Strata /unload), enqueue,
-/// long-poll for the grant while checking cancel + heartbeat, renew the lease while waiting, re-arm the
-/// lease when Strata reloads before the grant.
+/// Queue admission for one run: proxy lease for a loaded local model (its hook = gate /_gate/unload),
+/// enqueue, long-poll for the grant while checking cancel + heartbeat, renew the lease while waiting,
+/// re-arm the lease when the model reloads before the grant.
 async fn admit(db: &Arc<Db>, engine: &Arc<dyn Engine>, cfg: &Config, id: i64, warm: bool) -> Admit {
     use tower_queue::{NewJob, State};
     let mut lease = None;
-    if engine.strata_loaded().await {
-        match engine.q_acquire(strata_lease(cfg.queue_ttl_s)).await {
+    if engine.model_loaded().await {
+        match engine.q_acquire(model_lease(cfg.queue_ttl_s, cfg.env)).await {
             Ok(it) => lease = Some(it.id),
-            Err(e) => return Admit::Fallback(format!("Strata-Lease: {e}")),
+            Err(e) => return Admit::Fallback(format!("Modell-Lease: {e}")),
         }
     }
-    let job = NewJob { name: format!("Image Lab Lauf {id}"), holder: Some(crate::ACTOR.into()), priority: 0, steps: vec![job_needs(warm)], ttl_s: Some(cfg.queue_ttl_s) };
+    let job = NewJob { name: format!("Image Lab Lauf {id}"), holder: Some(crate::ACTOR.into()), priority: 0, steps: vec![job_needs(warm)], ttl_s: Some(cfg.queue_ttl_s), meta: Some(json!({ "origin": ORIGIN })) };
     let job_id = match engine.q_enqueue(job).await {
         Ok(it) => it.id,
         Err(e) => {
@@ -255,7 +271,7 @@ async fn admit(db: &Arc<Db>, engine: &Arc<dyn Engine>, cfg: &Config, id: i64, wa
             return Admit::Fallback(e.to_string());
         }
     };
-    tracing::info!("lab run {id}: Warteschlangen-Job {job_id} (warm={warm}, strata_lease={lease:?})");
+    tracing::info!("lab run {id}: Warteschlangen-Job {job_id} (warm={warm}, model_lease={lease:?})");
     set_phase(db, engine.as_ref(), id, "wartet auf GPU-Freigabe").await;
     let started = Instant::now();
     loop {
@@ -314,10 +330,10 @@ async fn admit(db: &Arc<Db>, engine: &Arc<dyn Engine>, cfg: &Config, id: i64, wa
                 }
             }
         }
-        // Strata reloaded (Hindsight, ~10 s after an unload) while the run still waits: re-arm the hook.
-        if !lease_live && engine.strata_loaded().await {
-            if let Ok(it) = engine.q_acquire(strata_lease(cfg.queue_ttl_s)).await {
-                tracing::info!("lab run {id}: Chat-Modell wieder geladen — Strata-Lease {} neu", it.id);
+        // Model reloaded (Hindsight, ~10 s after an unload) while the run still waits: re-arm the hook.
+        if !lease_live && engine.model_loaded().await {
+            if let Ok(it) = engine.q_acquire(model_lease(cfg.queue_ttl_s, cfg.env)).await {
+                tracing::info!("lab run {id}: Chat-Modell wieder geladen — Modell-Lease {} neu", it.id);
                 lease = Some(it.id);
             }
         }
@@ -465,14 +481,15 @@ pub fn startup_reset(db: &Db) -> anyhow::Result<()> {
 
 type DynFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// Outcome of asking Strata to unload off the GPU.
+/// Outcome of asking the gate to unload the local model off the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unload {
-    /// 200, an unreachable Strata (cards free), or an unexpected status: proceed.
+    /// 200, 501 (no unload method configured), an unreachable gate (cards free), or an unexpected
+    /// status: proceed.
     Go,
     /// 409: a chat request is still being answered — row back to pending, retry after a back-off.
     Busy,
-    /// 503: Strata itself hangs; the row errors.
+    /// 503: the unload itself failed (the model hangs); the row errors.
     Hung,
 }
 
@@ -488,7 +505,7 @@ pub struct HistoryOk {
 
 /// Every side effect the loop performs, so tests drive the state machine with a fake.
 pub trait Engine: Send + Sync {
-    fn strata_unload(&self) -> DynFuture<Unload>;
+    fn model_unload(&self) -> DynFuture<Unload>;
     /// MemAvailable from /proc/meminfo, GB.
     fn mem_available_gb(&self) -> DynFuture<f64>;
     fn unit_start(&self) -> DynFuture<()>;
@@ -508,8 +525,8 @@ pub trait Engine: Send + Sync {
     fn sleep(&self, d: Duration) -> DynFuture<()>;
 
     // queue mode — defaults = "no daemon", so an engine without a queue takes today's path.
-    /// Is Strata up with a model loaded (GET /health → loaded)?
-    fn strata_loaded(&self) -> DynFuture<bool> {
+    /// Is the local model up and loaded (gate GET /_gate/health → loaded)?
+    fn model_loaded(&self) -> DynFuture<bool> {
         Box::pin(async { false })
     }
     fn q_enqueue(&self, _j: tower_queue::NewJob) -> DynFuture<QRes<tower_queue::Item>> {
@@ -584,23 +601,24 @@ pub fn shared_client() -> &'static reqwest::Client {
 }
 
 /// GET /system_stats with a 2 s budget (used by the worker and by GET /status).
-pub async fn comfy_stats(client: &reqwest::Client) -> Option<Value> {
-    client.get(format!("{}/system_stats", comfy_base())).timeout(Duration::from_secs(2)).send().await.ok()?.json().await.ok()
+pub async fn comfy_stats(client: &reqwest::Client, env: LabEnv) -> Option<Value> {
+    client.get(format!("{}/system_stats", comfy_base(env))).timeout(Duration::from_secs(2)).send().await.ok()?.json().await.ok()
 }
 
 /// The real engine: loopback HTTP + `systemctl --user` + /proc/meminfo (+ tower-queued in queue mode).
 pub struct LiveEngine {
     http: reqwest::Client,
     queue: tower_queue::http_client::nonblocking::Client,
+    env: LabEnv,
 }
 
 impl LiveEngine {
-    pub fn new() -> Self {
-        LiveEngine { http: shared_client().clone(), queue: tower_queue::http_client::nonblocking::Client::new(&queue_base()) }
+    pub fn new(env: LabEnv) -> Self {
+        LiveEngine { http: shared_client().clone(), queue: tower_queue::http_client::nonblocking::Client::new(&queue_base()), env }
     }
 
-    async fn systemctl(sub: &str) {
-        let u = unit();
+    async fn systemctl(env: LabEnv, sub: &str) {
+        let u = unit(env);
         match tokio::process::Command::new("systemctl").args(["--user", sub, &u]).output().await {
             Ok(o) if o.status.success() => {}
             Ok(o) => tracing::warn!("systemctl --user {sub} {u}: {}", String::from_utf8_lossy(&o.stderr).trim()),
@@ -619,26 +637,27 @@ async fn q_raw<T: serde::de::DeserializeOwned>(base: &str, method: &str, path: &
     serde_json::from_slice(&b).map_err(|e| ClientError::Protocol(e.to_string()).into())
 }
 
-impl Default for LiveEngine {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+// `LiveEngine` has no `Default`: it needs the app's env prefix (`LabEnv`), which only the instance
+// knows — there is deliberately no app-neutral fallback (ADR 0026 §5).
 
 impl Engine for LiveEngine {
-    fn strata_unload(&self) -> DynFuture<Unload> {
+    fn model_unload(&self) -> DynFuture<Unload> {
         let http = self.http.clone();
-        let base = strata_base();
+        let base = gate_base(self.env);
         Box::pin(async move {
-            // wait=180: Strata's own unload waits for a running ComfyUI job; the client waits longer.
-            let url = format!("{base}/unload?wait=180");
+            // wait=180: the gate waits for in-flight model calls before it unloads; the client waits longer.
+            let url = format!("{base}/_gate/unload?wait=180");
             match http.post(&url).timeout(Duration::from_secs(200)).header("Content-Type", "application/json").json(&json!({})).send().await {
                 Ok(r) => match r.status().as_u16() {
                     409 => Unload::Busy,
                     503 => Unload::Hung,
+                    501 => {
+                        tracing::warn!("lab worker: Gate kann das Chat-Modell nicht entladen (501 unload_unsupported) — fahre fort");
+                        Unload::Go
+                    }
                     _ => Unload::Go,
                 },
-                // Strata down (connection refused) = the cards are free.
+                // gate down (connection refused) = nothing can hold the cards.
                 Err(_) => Unload::Go,
             }
         })
@@ -660,15 +679,18 @@ impl Engine for LiveEngine {
     }
 
     fn unit_start(&self) -> DynFuture<()> {
-        Box::pin(async { Self::systemctl("start").await })
+        let env = self.env;
+        Box::pin(async move { Self::systemctl(env, "start").await })
     }
     fn unit_stop(&self) -> DynFuture<()> {
-        Box::pin(async { Self::systemctl("stop").await })
+        let env = self.env;
+        Box::pin(async move { Self::systemctl(env, "stop").await })
     }
     fn unit_active(&self) -> DynFuture<bool> {
-        Box::pin(async {
+        let env = self.env;
+        Box::pin(async move {
             tokio::process::Command::new("systemctl")
-                .args(["--user", "is-active", "--quiet", &unit()])
+                .args(["--user", "is-active", "--quiet", &unit(env)])
                 .output()
                 .await
                 .map(|o| o.status.success())
@@ -677,14 +699,16 @@ impl Engine for LiveEngine {
     }
     fn comfy_up(&self) -> DynFuture<bool> {
         let http = self.http.clone();
-        Box::pin(async move { comfy_stats(&http).await.is_some() })
+        let env = self.env;
+        Box::pin(async move { comfy_stats(&http, env).await.is_some() })
     }
     fn upload_image(&self, name: String, bytes: Vec<u8>) -> DynFuture<anyhow::Result<String>> {
         let http = self.http.clone();
+        let base = comfy_base(self.env);
         Box::pin(async move {
             let part = reqwest::multipart::Part::bytes(bytes).file_name(name).mime_str("image/png")?;
             let form = reqwest::multipart::Form::new().part("image", part).text("overwrite", "true");
-            let r = http.post(format!("{}/upload/image", comfy_base())).timeout(Duration::from_secs(60)).multipart(form).send().await?;
+            let r = http.post(format!("{base}/upload/image")).timeout(Duration::from_secs(60)).multipart(form).send().await?;
             let status = r.status();
             let body: Value = r.json().await.map_err(|e| anyhow::anyhow!("upload/image ({status}): invalid json: {e}"))?;
             if !status.is_success() {
@@ -699,8 +723,9 @@ impl Engine for LiveEngine {
     }
     fn queue_prompt(&self, graph: Value) -> DynFuture<anyhow::Result<String>> {
         let http = self.http.clone();
+        let base = comfy_base(self.env);
         Box::pin(async move {
-            let r = http.post(format!("{}/prompt", comfy_base())).timeout(Duration::from_secs(30)).json(&json!({"prompt": graph, "client_id": "zwerk-lab"})).send().await?;
+            let r = http.post(format!("{base}/prompt")).timeout(Duration::from_secs(30)).json(&json!({"prompt": graph, "client_id": "zwerk-lab"})).send().await?;
             let status = r.status();
             let body: Value = r.json().await.map_err(|e| anyhow::anyhow!("prompt ({status}): invalid json: {e}"))?;
             if !status.is_success() {
@@ -712,16 +737,18 @@ impl Engine for LiveEngine {
     }
     fn history(&self, prompt_id: String) -> DynFuture<anyhow::Result<Option<HistoryOk>>> {
         let http = self.http.clone();
+        let base = comfy_base(self.env);
         Box::pin(async move {
-            let body: Value = http.get(format!("{}/history/{prompt_id}", comfy_base())).timeout(Duration::from_secs(10)).send().await?.json().await?;
+            let body: Value = http.get(format!("{base}/history/{prompt_id}")).timeout(Duration::from_secs(10)).send().await?.json().await?;
             Ok(parse_history(&body, &prompt_id))
         })
     }
     fn view(&self, filename: String, subfolder: String, kind: String) -> DynFuture<anyhow::Result<Vec<u8>>> {
         let http = self.http.clone();
+        let base = comfy_base(self.env);
         Box::pin(async move {
             let r = http
-                .get(format!("{}/view", comfy_base()))
+                .get(format!("{base}/view"))
                 .query(&[("filename", filename.as_str()), ("subfolder", subfolder.as_str()), ("type", kind.as_str())])
                 .timeout(Duration::from_secs(30))
                 .send()
@@ -732,18 +759,20 @@ impl Engine for LiveEngine {
     }
     fn interrupt(&self) -> DynFuture<()> {
         let http = self.http.clone();
+        let base = comfy_base(self.env);
         Box::pin(async move {
-            let _ = http.post(format!("{}/interrupt", comfy_base())).timeout(Duration::from_secs(5)).json(&json!({})).send().await;
+            let _ = http.post(format!("{base}/interrupt")).timeout(Duration::from_secs(5)).json(&json!({})).send().await;
         })
     }
     fn sleep(&self, d: Duration) -> DynFuture<()> {
         Box::pin(async move { tokio::time::sleep(d).await })
     }
 
-    fn strata_loaded(&self) -> DynFuture<bool> {
+    fn model_loaded(&self) -> DynFuture<bool> {
         let http = self.http.clone();
+        let base = gate_base(self.env);
         Box::pin(async move {
-            let Ok(r) = http.get(format!("{}/health", strata_base())).timeout(Duration::from_secs(3)).send().await else { return false };
+            let Ok(r) = http.get(format!("{base}/_gate/health")).timeout(Duration::from_secs(3)).send().await else { return false };
             r.json::<Value>().await.is_ok_and(|v| v["loaded"].as_bool() == Some(true))
         })
     }
@@ -787,15 +816,16 @@ impl Engine for LiveEngine {
 
 // ── the loop ───────────────────────────────────────────────────────────────────────────────────────
 
-/// Spawn the worker — called once from `routes()`, only when ZWERK_LAB=on.
-pub fn spawn(db: Arc<Db>, data: PathBuf) {
+/// Spawn the worker — called once from `routes()`, only when the instance's `<PREFIX>_LAB=on`.
+pub fn spawn(db: Arc<Db>, data: PathBuf, inst: &LabInstance) {
+    let env = inst.env();
     tokio::spawn(async move {
-        run_loop(db, data, Arc::new(LiveEngine::new()), Config::live()).await;
+        run_loop(db, data, Arc::new(LiveEngine::new(env)), Config::live(env)).await;
     });
 }
 
 pub async fn run_loop(db: Arc<Db>, data: PathBuf, engine: Arc<dyn Engine>, cfg: Config) {
-    tracing::info!("lab worker an (Engine {} · Strata {})", comfy_base(), strata_base());
+    tracing::info!("lab worker an (Engine {} · Gate {})", comfy_base(cfg.env), gate_base(cfg.env));
     let _ = startup_reset(&db);
     let _ = crate::runs::heartbeat(&db);
     let mut backoff: HashMap<i64, Instant> = HashMap::new();
@@ -821,10 +851,16 @@ pub async fn run_loop(db: Arc<Db>, data: PathBuf, engine: Arc<dyn Engine>, cfg: 
     }
 }
 
-/// One full attempt for one row. Queue mode: admission via tower-queued first (the daemon's Strata
+/// One full attempt for one row. Queue mode: admission via tower-queued first (the daemon's model
 /// hook replaces the up-front unload), then the attempt, then step-done; daemon unreachable ⇒ today's path.
 async fn process(db: &Arc<Db>, data: &Path, engine: &Arc<dyn Engine>, cfg: &Config, row: RunRow) {
     let id = row.run_id;
+    // ADR 0026: a Process tool is a local CPU job (headless Blender). No GPU, no model hand-off, no
+    // tower-queue admission, no ComfyUI unit — none of that applies; it runs synchronously here.
+    if crate::tools::get(&row.tool).map(|t| t.backend) == Some(LabBackend::Process) {
+        process_local(db, data, engine, cfg, row).await;
+        return;
+    }
     if cfg.queue {
         mark_running(db, engine.as_ref(), id, "wartet auf GPU-Freigabe").await;
         let warm = engine.unit_active().await;
@@ -854,11 +890,290 @@ async fn process(db: &Arc<Db>, data: &Path, engine: &Arc<dyn Engine>, cfg: &Conf
     attempt(db, data, engine, cfg, row, false).await;
 }
 
+/// Hard wall-clock limit for one local Process run (a Blender factorize of up to 8 directions).
+const PROCESS_JOB_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// The absolute Blender binary for Process tools: the instance env (`TW_BLENDER` / `ZWERK_BLENDER`),
+/// else the per-user install (`$HOME/.local/bin/blender` — a systemd user unit has no `~/.local/bin`
+/// on PATH, so a bare `blender` would not resolve), else plain `blender`.
+pub fn blender_bin(env: LabEnv) -> String {
+    if let Some(b) = env.var("BLENDER") {
+        if !b.trim().is_empty() {
+            return b;
+        }
+    }
+    match std::env::var_os("HOME") {
+        Some(h) => format!("{}/.local/bin/blender", Path::new(&h).display()),
+        None => "blender".to_string(),
+    }
+}
+
+/// The Process path: a local CPU tool (headless Blender, `tools/factorize/rig.py`). It runs to
+/// completion right here — no tower-queue, no model hand-off, no RAM guard, no ComfyUI unit — and
+/// writes the run's files into `<data>/lab/runs/<id>/`. `output_path` becomes `preview.png`, so the
+/// existing `/view/{id}` still serves a picture; the full file list lands in `outputs_json`.
+async fn process_local(db: &Arc<Db>, data: &Path, engine: &Arc<dyn Engine>, cfg: &Config, row: RunRow) {
+    let id = row.run_id;
+    // Process tools are TriebWerk-only so far → their phases are English (ADR 0018); the Graph
+    // phases above stay German for zwerk.
+    mark_running(db, engine.as_ref(), id, "preparing model").await;
+
+    let params: Value = serde_json::from_str(&row.params_json).unwrap_or(Value::Null);
+    let run_dir = data.join("lab").join("runs").join(id.to_string());
+    if let Err(e) = std::fs::create_dir_all(&run_dir) {
+        fail(db, id, &format!("run folder: {e}"));
+        return;
+    }
+    // stage the model blob under its stored name (`zwerk-<sha>.<ext>`) so Blender imports by suffix;
+    // a hard link (same filesystem) instead of reading a 100+ MB model into memory, else a copy
+    let model_path = match stage_source(db, data, &row.source_sha, &run_dir) {
+        Ok(p) => p,
+        Err(e) => {
+            fail(db, id, &clip400(&format!("model: {e:#}")));
+            return;
+        }
+    };
+    if !is_model_ext(model_path.extension().and_then(|e| e.to_str()).unwrap_or("")) {
+        fail(db, id, "the selected source is not a 3D model (.glb .gltf .obj .stl .fbx) — upload a model and start again");
+        return;
+    }
+
+    let job = json!({
+        "model": model_path.display().to_string(),
+        "out": run_dir.display().to_string(),
+        "directions": params["directions"].as_i64().unwrap_or(1),
+        "seed": params["seed"].as_u64().unwrap_or(0),
+        "target_px": params["target_px"].as_i64().unwrap_or(256),
+        "post": params["post"].as_str().unwrap_or("off"),
+        "sheet": true,
+    });
+    let job_path = run_dir.join("job.json");
+    let rig_path = run_dir.join("rig.py");
+    if let Err(e) = std::fs::write(&job_path, serde_json::to_vec_pretty(&job).unwrap_or_default()) {
+        fail(db, id, &format!("job.json: {e}"));
+        return;
+    }
+    // embed the rig so the run needs no path into the repo at all
+    if let Err(e) = std::fs::write(&rig_path, include_str!("../tools/factorize/rig.py")) {
+        fail(db, id, &format!("rig.py: {e}"));
+        return;
+    }
+
+    let bin = blender_bin(cfg.env);
+    tracing::info!("lab run {id}: factorize — Blender {bin}");
+    set_phase(db, engine.as_ref(), id, "starting Blender").await;
+    // every `LABPROGRESS …` line of the rig becomes the run's phase (the cockpit polls it every 2 s);
+    // a run the user stopped (route marks it cancelled) kills Blender at the next stdout line
+    let pdb = db.clone();
+    let mut last_check = Instant::now();
+    let on_line = move |progress: Option<&str>| -> bool {
+        if let Some(p) = progress {
+            if let Some(phase) = progress_phase(p) {
+                let _ = pdb.write(|c| Ok(c.execute("UPDATE lab_runs SET phase = ? WHERE run_id = ? AND status = 'running'", rusqlite::params![phase, id])?));
+            }
+        }
+        if last_check.elapsed() >= Duration::from_secs(1) {
+            last_check = Instant::now();
+            return run_status(&pdb, id).as_deref() == Some("running");
+        }
+        true
+    };
+    let (code, stdout, stderr) = match run_blender(&bin, &rig_path, &job_path, PROCESS_JOB_TIMEOUT, on_line).await {
+        Ok(t) => t,
+        Err(e) => {
+            if run_status(db, id).as_deref() == Some("cancelled") {
+                tracing::info!("lab run {id}: stopped by the user — Blender killed");
+                return;
+            }
+            fail(db, id, &clip400(&format!("Blender: {e:#}")));
+            return;
+        }
+    };
+    let parsed = parse_rig_output(&stdout);
+    if code != 0 || parsed.is_none() {
+        fail(db, id, &clip400(&rig_failure(code, &stdout, &stderr)));
+        return;
+    }
+    let outputs = parsed.unwrap();
+
+    let preview = run_dir.join("preview.png");
+    let path = preview.display().to_string();
+    let outputs_json = serde_json::to_string(&json!({"frames": outputs["frames"], "sheet": outputs["sheet"]})).unwrap_or_default();
+    match db.write(|c| {
+        Ok(c.execute(
+            "UPDATE lab_runs SET status = 'done', phase = 'done', error = NULL, output_path = ?, outputs_json = ?, finished_at = ? WHERE run_id = ? AND status = 'running'",
+            rusqlite::params![path, outputs_json, now(), id],
+        )?)
+    }) {
+        Ok(_) => tracing::info!("lab run {id}: done → {path}"),
+        Err(e) => tracing::warn!("lab worker {id}: done: {e:#}"),
+    }
+}
+
+/// The model formats the factorize rig imports (`tools/factorize/rig.py::import_model`).
+pub const MODEL_EXTS: &[&str] = &["glb", "gltf", "obj", "stl", "fbx"];
+
+pub fn is_model_ext(ext: &str) -> bool {
+    MODEL_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+}
+
+#[cfg(test)]
+mod model_ext_tests {
+    use super::*;
+
+    /// A model uploaded before the fix sits in the store as `.bin` — the run still stages it as `.glb`.
+    #[test]
+    fn a_bin_stored_model_is_staged_under_its_model_extension() {
+        let dir = std::env::temp_dir().join(format!("mod-lab-modelext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("blob.bin");
+        std::fs::write(&f, b"glTF\x02\x00\x00\x00rest").unwrap();
+        assert_eq!(model_ext_of(Some("Meshy_texture.GLB"), &f).as_deref(), Some("glb"));
+        assert_eq!(model_ext_of(Some("chair.obj"), &f).as_deref(), Some("obj"));
+        assert_eq!(model_ext_of(None, &f).as_deref(), Some("glb"), "GLB magic without a name");
+        std::fs::write(&f, b"\x89PNG....").unwrap();
+        assert_eq!(model_ext_of(Some("photo.png"), &f), None, "an image stays not-a-model");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The model extension of a stored blob that the kernel recorded as `bin`: the original file name's
+/// suffix when it is a model format, else `glb` when the file starts with the GLB magic `glTF`.
+fn model_ext_of(orig_name: Option<&str>, path: &Path) -> Option<String> {
+    if let Some(e) = orig_name.and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase()) {
+        if is_model_ext(&e) {
+            return Some(e);
+        }
+    }
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path).ok()?.read_exact(&mut magic).ok()?;
+    (&magic == b"glTF").then(|| "glb".to_string())
+}
+
+/// Put the stored source file into the run folder as `zwerk-<sha>.<ext>`: hard link when the store and
+/// the run folder share a filesystem (always, both live under `<data>`), else a copy.
+fn stage_source(db: &Arc<Db>, data: &Path, sha: &str, run_dir: &Path) -> anyhow::Result<PathBuf> {
+    let ext: String = db
+        .read(|c| Ok(c.query_row("SELECT ext FROM files WHERE sha256 = ?", [sha], |r| r.get::<_, String>(0)).optional()?))?
+        .ok_or_else(|| anyhow::anyhow!("no files row for sha {}", clip400(sha)))?;
+    let src = Store::new(data).original_path(sha, &ext);
+    // the kernel store sniffs only images/PDF, so a model uploaded through `Store::put` sits as `.bin`;
+    // Blender imports by suffix → stage it under the model extension (file name, else GLB magic)
+    let stage_ext = if is_model_ext(&ext) {
+        ext.clone()
+    } else {
+        let orig: Option<String> = db
+            .read(|c| Ok(c.query_row("SELECT orig_name FROM files WHERE sha256 = ?", [sha], |r| r.get::<_, Option<String>>(0)).optional()?.flatten()))?;
+        model_ext_of(orig.as_deref(), &src).unwrap_or(ext.clone())
+    };
+    let dest = run_dir.join(format!("zwerk-{sha}.{stage_ext}"));
+    if dest.exists() {
+        return Ok(dest);
+    }
+    if std::fs::hard_link(&src, &dest).is_err() {
+        std::fs::copy(&src, &dest).map_err(|e| anyhow::anyhow!("{}: {e}", src.display()))?;
+    }
+    Ok(dest)
+}
+
+/// One rig progress line (`LABPROGRESS import` · `render 3 8` · `sheet`) → the phase the cockpit shows.
+fn progress_phase(p: &str) -> Option<String> {
+    let w: Vec<&str> = p.split_whitespace().collect();
+    match w.as_slice() {
+        ["import"] => Some("importing model".into()),
+        ["fit"] => Some("framing model".into()),
+        ["render", i, n] => Some(format!("rendering view {i}/{n}")),
+        ["sheet"] => Some("building sprite sheet".into()),
+        _ => None,
+    }
+}
+
+/// The human-readable reason a rig run failed: the rig's own `{"ok":false,"error":…}` line when it
+/// wrote one, else the last lines of stderr (Blender's traceback ends with the actual exception).
+fn rig_failure(code: i32, stdout: &str, stderr: &str) -> String {
+    let own = stdout.lines().rev().find_map(|l| {
+        let v: Value = serde_json::from_str(l.trim()).ok()?;
+        (v["ok"].as_bool() == Some(false)).then(|| v["error"].as_str().unwrap_or("").to_string())
+    });
+    if let Some(msg) = own.filter(|m| !m.trim().is_empty()) {
+        return format!("Blender: {}", msg.trim());
+    }
+    let tail: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let tail = tail[tail.len().saturating_sub(3)..].join(" · ");
+    if tail.is_empty() { format!("Blender exited with code {code} and no message") } else { format!("Blender (exit {code}): {tail}") }
+}
+
+/// Spawn `<blender> --background --factory-startup --python <rig> -- --job <job>`, stream its stdout
+/// line by line (`on_line(Some(progress))` for a `LABPROGRESS …` line, `on_line(None)` otherwise; it
+/// answers false to stop the run), collect stderr, and kill Blender after `timeout` or on a stop
+/// (dropping the future drops the child; `kill_on_drop` then stops Blender).
+async fn run_blender(
+    bin: &str,
+    rig: &Path,
+    job: &Path,
+    timeout: Duration,
+    mut on_line: impl FnMut(Option<&str>) -> bool + Send,
+) -> anyhow::Result<(i32, String, String)> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.arg("--background")
+        .arg("--factory-startup")
+        .arg("--python")
+        .arg(rig)
+        .arg("--")
+        .arg("--job")
+        .arg(job)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("could not start {bin}: {e}"))?;
+    let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout pipe"))?;
+    let mut stderr = child.stderr.take().ok_or_else(|| anyhow::anyhow!("no stderr pipe"))?;
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf).await;
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let work = async move {
+        let mut lines = BufReader::new(stdout).lines();
+        let mut out = String::new();
+        while let Some(line) = lines.next_line().await? {
+            if !on_line(line.strip_prefix("LABPROGRESS ").map(str::trim)) {
+                return Err(anyhow::anyhow!("stopped"));
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
+        let status = child.wait().await?;
+        anyhow::Ok((status.code().unwrap_or(-1), out))
+    };
+    let (code, out) = match tokio::time::timeout(timeout, work).await {
+        Ok(r) => r?,
+        Err(_) => return Err(anyhow::anyhow!("timed out after {} s", timeout.as_secs())),
+    };
+    Ok((code, out, err_task.await.unwrap_or_default()))
+}
+
+/// The rig's contract: its last stdout line is `{"ok":true,"frames":[…],"sheet":…}`. Search backwards
+/// past Blender's own chatter for that line; anything else (or `ok:false`) is a failure.
+fn parse_rig_output(stdout: &str) -> Option<Value> {
+    stdout.lines().rev().find_map(|l| {
+        let t = l.trim();
+        if t.is_empty() {
+            return None;
+        }
+        let v: Value = serde_json::from_str(t).ok()?;
+        (v["ok"].as_bool() == Some(true)).then_some(v)
+    })
+}
+
 /// unload (skipped when the queue granted) → RAM guard → engine up → upload → prompt → settle.
 async fn attempt(db: &Arc<Db>, data: &Path, engine: &Arc<dyn Engine>, cfg: &Config, row: RunRow, granted: bool) {
     let id = row.run_id;
     if !granted {
-        match engine.strata_unload().await {
+        match engine.model_unload().await {
             Unload::Busy => {
                 set_phase(db, engine.as_ref(), id, "Chat-Modell antwortet noch").await;
                 if let Err(e) = db.write(|c| Ok(c.execute("UPDATE lab_runs SET status = 'pending', started_at = NULL WHERE run_id = ?", [id])?)) {
@@ -877,10 +1192,10 @@ async fn attempt(db: &Arc<Db>, data: &Path, engine: &Arc<dyn Engine>, cfg: &Conf
         }
     }
 
-    // RAM guard: Strata reloads itself within ~10 s of an unload (another service calls it
+    // RAM guard: the local model reloads within ~10 s of an unload (another service calls it
     // constantly), so a reload that raced ahead of us shows here as a shrunken MemAvailable.
-    // Queue mode: the grant already proved MemAvailable ≥ the claim; this only catches a Strata
-    // reload in the window between grant and engine start (Strata does not queue before step 8).
+    // Queue mode: the grant already proved MemAvailable ≥ the claim; this only catches a model
+    // reload in the window between grant and engine start (the model does not queue before step 8).
     // A running unit already holds the Klein set (~31 GB RSS): MemAvailable then can never reach the
     // threshold, and the job needs no new RAM — the guard only protects an engine START.
     let mut ram_ok = engine.unit_active().await;
@@ -891,7 +1206,7 @@ async fn attempt(db: &Arc<Db>, data: &Path, engine: &Arc<dyn Engine>, cfg: &Conf
         }
         if try_no + 1 < cfg.max_ram_retries.max(1) {
             tracing::info!("lab run {id}: RAM-Guard greift — Chat-Modell wird erneut entladen");
-            engine.strata_unload().await;
+            engine.model_unload().await;
         }
     }
     if !ram_ok {
@@ -999,7 +1314,7 @@ async fn wait_comfy_up(db: &Db, engine: &Arc<dyn Engine>, cfg: &Config) -> bool 
 }
 
 /// POST /prompt happened: watch /history every second, fetch /view the instant the status appears
-/// (the unit may die ~6 s later when Strata reloads), persist the bytes verbatim, settle the row.
+/// (the unit may die ~6 s later when the local model reloads), persist the bytes verbatim, settle the row.
 #[allow(clippy::too_many_arguments)]
 async fn settle_job(
     db: &Arc<Db>,
@@ -1029,7 +1344,7 @@ async fn settle_job(
         let h = match engine.history(prompt_id.to_string()).await {
             Ok(h) => h,
             Err(e) => {
-                // transport error: most likely the unit vanished under us (Strata's load hook stops it).
+                // transport error: most likely the unit vanished under us (the gate's before_load hook stops it).
                 if engine.unit_active().await {
                     tracing::warn!("lab run {id}: history-Fehler bei aktiver Engine ({e:#}) — schaue weiter");
                     continue;
@@ -1134,9 +1449,21 @@ mod tests {
         sleep_ms: AtomicUsize,
         /// Some = an in-process queue daemon (the real pure scheduler) answers the q_* calls.
         queue: Mutex<Option<tower_queue::sched::Sched>>,
-        strata: AtomicBool,
+        model: AtomicBool,
         hooks_fired: AtomicUsize,
         renews: AtomicUsize,
+    }
+
+    /// The contract with the rig: every `LABPROGRESS …` line `tools/factorize/rig.py::progress` prints
+    /// must land on a phase here — a rig line that falls through the match would leave the cockpit
+    /// showing the previous phase for the rest of the run.
+    #[test]
+    fn rig_progress_lines_become_phases() {
+        assert_eq!(progress_phase("import").as_deref(), Some("importing model"));
+        assert_eq!(progress_phase("fit").as_deref(), Some("framing model"));
+        assert_eq!(progress_phase("render 3 8").as_deref(), Some("rendering view 3/8"));
+        assert_eq!(progress_phase("sheet").as_deref(), Some("building sprite sheet"));
+        assert_eq!(progress_phase("unknown stage"), None, "a rig line we do not know leaves the phase as it is");
     }
 
     fn ms() -> u64 {
@@ -1148,7 +1475,7 @@ mod tests {
         let dev = |n: &str, kind, total| Device { name: n.into(), kind, label: None, total, margin: 0 };
         tower_queue::sched::Sched::new(Resources {
             devices: vec![dev("gpu0", DevKind::Gpu { index: 0 }, 16303), dev("ram", DevKind::Ram, 63632)],
-            lanes: vec!["model".into(), "comfy".into(), "net".into()],
+            lanes: vec!["llm".into(), "gpu".into(), "net".into()],
             timing: Timing::default(),
         })
     }
@@ -1158,7 +1485,7 @@ mod tests {
             *self.queue.lock().unwrap() = Some(test_sched());
             self.clone()
         }
-        /// One daemon round: tick, fire hooks (Strata answers 200 → unloads), persist nothing.
+        /// One daemon round: tick, fire hooks (the gate answers 200 → unloads), persist nothing.
         fn q<T>(&self, f: impl FnOnce(&mut tower_queue::sched::Sched, u64) -> Result<T, tower_queue::sched::SchedErr>) -> DynFuture<QRes<T>>
         where
             T: Send + 'static,
@@ -1171,7 +1498,7 @@ mod tests {
             while !hooks.is_empty() {
                 for h in hooks {
                     self.hooks_fired.fetch_add(1, Ordering::SeqCst);
-                    self.strata.store(false, Ordering::SeqCst);
+                    self.model.store(false, Ordering::SeqCst);
                     s.hook_result(h.lease, Ok(()), now);
                 }
                 hooks = s.tick(now);
@@ -1213,7 +1540,7 @@ mod tests {
                 polls: AtomicUsize::new(0),
                 sleep_ms: AtomicUsize::new(1),
                 queue: Mutex::new(None),
-                strata: AtomicBool::new(false),
+                model: AtomicBool::new(false),
                 hooks_fired: AtomicUsize::new(0),
                 renews: AtomicUsize::new(0),
             })
@@ -1223,7 +1550,7 @@ mod tests {
     const VIEW_BYTES: &[u8] = b"\x89PNG\r\n\x1a\nFAKE-LAB-OUTPUT";
 
     impl Engine for Fake {
-        fn strata_unload(&self) -> DynFuture<Unload> {
+        fn model_unload(&self) -> DynFuture<Unload> {
             self.unload_calls.fetch_add(1, Ordering::SeqCst);
             let u = self.unload.lock().unwrap().pop_front().unwrap_or(Unload::Go);
             Box::pin(async move { u })
@@ -1292,8 +1619,8 @@ mod tests {
             let d = Duration::from_millis(self.sleep_ms.load(Ordering::SeqCst) as u64);
             Box::pin(async move { tokio::time::sleep(d).await })
         }
-        fn strata_loaded(&self) -> DynFuture<bool> {
-            let v = self.strata.load(Ordering::SeqCst);
+        fn model_loaded(&self) -> DynFuture<bool> {
+            let v = self.model.load(Ordering::SeqCst);
             Box::pin(async move { v })
         }
         fn q_enqueue(&self, j: tower_queue::NewJob) -> DynFuture<QRes<tower_queue::Item>> {
@@ -1343,6 +1670,7 @@ mod tests {
             queue_max_wait: Duration::from_secs(5),
             queue_renew: Duration::from_millis(5),
             queue_ttl_s: 120,
+            env: crate::LabEnv::new("ZWERK"),
         }
     }
 
@@ -1566,31 +1894,33 @@ mod tests {
         let id = seed(&db, &sha, "pending", 0);
         run_q(&db, &dir, &fake, id).await;
         assert_eq!(row(&db, id)["status"], "done");
-        assert_eq!(fake.unload_calls.load(Ordering::SeqCst), 0, "granted run must not POST Strata /unload itself");
+        assert_eq!(fake.unload_calls.load(Ordering::SeqCst), 0, "granted run must not POST /_gate/unload itself");
         let items = fake.q_items();
         assert_eq!(items.len(), 1);
         let j = &items[0];
         assert_eq!((j.kind, j.state), (tower_queue::Kind::Job, tower_queue::State::Done));
-        assert_eq!(j.steps[0], job_needs(false), "cold run claims gpu0 + ram + lane comfy");
-        assert_eq!(j.steps[0].lanes, vec!["comfy".to_string()]);
+        assert_eq!(j.steps[0], job_needs(false), "cold run claims gpu0 + ram + lanes gpu and llm");
+        assert_eq!(j.steps[0].lanes, vec!["gpu".to_string(), "llm".to_string()]);
+        assert_eq!(j.meta.as_ref().and_then(|m| m["origin"].as_str()), Some(ORIGIN), "the Jobs table shows where the run came from");
         assert_eq!(j.steps[0].devices.get("gpu0"), Some(&NEED_GPU0_MIB));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn queue_strata_hook_replaces_own_unload() {
+    async fn queue_model_hook_replaces_own_unload() {
         let (db, dir, sha) = setup("qhook");
         let fake = Fake::new(HistoryMode::OkAfter).with_queue();
-        fake.strata.store(true, Ordering::SeqCst); // chat model loaded
+        fake.model.store(true, Ordering::SeqCst); // chat model loaded
         let id = seed(&db, &sha, "pending", 0);
         run_q(&db, &dir, &fake, id).await;
         assert_eq!(row(&db, id)["status"], "done");
         assert_eq!(fake.unload_calls.load(Ordering::SeqCst), 0, "the daemon's hook unloads, not the worker");
-        assert_eq!(fake.hooks_fired.load(Ordering::SeqCst), 1, "Strata lease hook fired once");
+        assert_eq!(fake.hooks_fired.load(Ordering::SeqCst), 1, "model lease hook fired once");
         let items = fake.q_items();
         let lease = items.iter().find(|i| i.kind == tower_queue::Kind::Lease).expect("proxy lease");
-        assert_eq!(lease.holder.as_deref(), Some(STRATA_HOLDER));
-        assert!(lease.hook.as_ref().unwrap().url.ends_with("/unload?wait=100"));
+        assert_eq!(lease.holder.as_deref(), Some(MODEL_HOLDER));
+        assert_eq!(lease.meta.as_ref().and_then(|m| m["origin"].as_str()), Some(ORIGIN), "the proxy lease names its source too");
+        assert!(lease.hook.as_ref().unwrap().url.ends_with("/_gate/unload?wait=100"));
         assert_eq!((lease.state, lease.reason.as_deref()), (tower_queue::State::Done, Some("released by hook")));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1602,7 +1932,7 @@ mod tests {
         let id = seed(&db, &sha, "pending", 0);
         run_q(&db, &dir, &fake, id).await;
         assert_eq!(row(&db, id)["status"], "done");
-        assert_eq!(fake.unload_calls.load(Ordering::SeqCst), 1, "fallback = own Strata unload as before");
+        assert_eq!(fake.unload_calls.load(Ordering::SeqCst), 1, "fallback = own model unload as before");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1610,7 +1940,7 @@ mod tests {
     async fn queue_waits_behind_holder_and_cancel_cancels_the_job() {
         let (db, dir, sha) = setup("qwait");
         let fake = Fake::new(HistoryMode::OkAfter).with_queue();
-        // someone else holds lane comfy (no hook) → the run waits
+        // someone else holds lane gpu (no hook) → the run waits
         {
             let mut g = fake.queue.lock().unwrap();
             let s = g.as_mut().unwrap();
@@ -1677,5 +2007,94 @@ mod tests {
         assert!(fake.stopped.load(Ordering::SeqCst), "unit stopped after the idle window");
         assert!(crate::runs::worker_alive(&db).unwrap(), "the loop keeps the heartbeat fresh");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// END-TO-END: the real Process path against a REAL Blender and a REAL `.glb`. Gated: set
+    /// `TW_LAB_E2E_GLB` to a model file (and optionally `TW_LAB_E2E_DIR` to a scratch data dir);
+    /// without the var the test is a no-op so the suite stays offline and fast. It drives the compiled
+    /// worker path — `enqueue` → `process` → `process_local` → Blender — never rig.py directly.
+    #[tokio::test]
+    async fn factorize_process_path_against_real_blender() {
+        let Ok(glb) = std::env::var("TW_LAB_E2E_GLB") else {
+            eprintln!("TW_LAB_E2E_GLB unset — skipping the real-Blender factorize proof");
+            return;
+        };
+        crate::test_init();
+        let dir = std::env::var_os("TW_LAB_E2E_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("zwerk-lab-factorize-e2e-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Db::open(&dir.join("zwerk.db")).unwrap());
+
+        // store the real model under a fixed sha and register it in `files` (as the upload route would)
+        let bytes = std::fs::read(&glb).unwrap();
+        let sha = format!("e2efactorize{}", "0".repeat(64 - "e2efactorize".len()));
+        let store = Store::new(&dir);
+        let mpath = store.original_path(&sha, "glb");
+        std::fs::create_dir_all(mpath.parent().unwrap()).unwrap();
+        std::fs::write(&mpath, &bytes).unwrap();
+        db.write(|c| {
+            Ok(c.execute(
+                "INSERT INTO files (sha256, ext, mime, bytes, created_at) VALUES (?, 'glb', 'model/gltf-binary', ?, ?)",
+                rusqlite::params![sha, bytes.len() as i64, now()],
+            )?)
+        })
+        .unwrap();
+
+        // enqueue through the real, validated path (a Process tool: no Klein prompt)
+        let req = crate::runs::NewRun {
+            artikel_no: 0,
+            tool: "factorize".into(),
+            upload_sha: Some(sha.clone()),
+            directions: Some(1),
+            target_px: Some(256),
+            post: Some("off".into()),
+            app: Some("triebwerk".into()),
+            ..Default::default()
+        };
+        let (id, _) = crate::runs::enqueue(&db, &req, "e2e").unwrap();
+
+        // the engine must stay untouched: the Process path uses none of it
+        let fake = Fake::new(HistoryMode::Empty);
+        let engine: Arc<dyn Engine> = fake.clone();
+        process(&db, &dir, &engine, &cfg(), reload_row(&db, id)).await;
+
+        let r = row(&db, id);
+        println!("PROOF run row = {}", serde_json::to_string_pretty(&r).unwrap());
+        let run_dir = dir.join("lab").join("runs").join(id.to_string());
+        println!("PROOF run dir {}:", run_dir.display());
+        if let Ok(rd) = std::fs::read_dir(&run_dir) {
+            for e in rd.flatten() {
+                let m = e.metadata().unwrap();
+                println!("  {} ({} bytes)", e.path().display(), m.len());
+            }
+        }
+        println!(
+            "PROOF engine untouched: unload_calls={} unit_stopped={} comfy_polls={}",
+            fake.unload_calls.load(Ordering::SeqCst),
+            fake.stopped.load(Ordering::SeqCst),
+            fake.polls.load(Ordering::SeqCst)
+        );
+
+        assert_eq!(r["status"], "done", "run did not finish: {r}");
+        assert_eq!(r["phase"], "done", "the Blender path reports its phases in English (ADR 0018)");
+        let out = r["output_path"].as_str().unwrap();
+        assert!(out.ends_with("preview.png"), "output_path points at preview.png: {out}");
+        assert!(std::path::Path::new(out).exists(), "preview.png exists");
+        assert!(run_dir.join("frame_0.png").exists(), "the direction frame was written");
+        assert!(run_dir.join("sheet.png").exists(), "the sprite sheet was written");
+        assert!(run_dir.join("job.json").exists());
+        assert!(run_dir.join("rig.py").exists(), "the rig was embedded, not referenced from the repo");
+        assert!(r["outputs"]["frames"].is_array(), "outputs.frames recorded on the row");
+        assert_eq!(r["outputs"]["sheet"], "sheet.png");
+        // ComfyUI / the local model were never involved
+        assert_eq!(fake.unload_calls.load(Ordering::SeqCst), 0, "no model unload");
+        assert!(!fake.stopped.load(Ordering::SeqCst), "the ComfyUI unit was never started/stopped");
+        assert_eq!(fake.polls.load(Ordering::SeqCst), 0, "no ComfyUI /history polling");
+        // keep the scratch dir for inspection (TW_LAB_E2E_DIR); clean only the shared temp default
+        if std::env::var_os("TW_LAB_E2E_DIR").is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

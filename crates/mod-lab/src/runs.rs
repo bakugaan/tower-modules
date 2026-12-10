@@ -54,6 +54,15 @@ pub struct NewRun {
     pub no_wheels: bool,
     /// Freisteller: mirror glass reflects an empty white studio instead of the shoot. 0.8.16
     pub mirror_clean: bool,
+    /// Process tool `factorize`: 1 or 8 directional sprites (default 1).
+    pub directions: Option<i64>,
+    /// Process tool `factorize`: sprite size in pixels, 16..=1024 (default 256).
+    pub target_px: Option<i64>,
+    /// Process tool `factorize`: post-processing, `"off"` (default) or `"palette"`.
+    pub post: Option<String>,
+    /// The app this request came in for (`zwerk` / `triebwerk`): enforces that the tool is offered
+    /// there ([`crate::tools::for_app`]). `None` (tests, old callers) skips the check.
+    pub app: Option<String>,
 }
 
 /// A fresh group key for a multi-image run.
@@ -93,7 +102,7 @@ pub fn enqueue_many(db: &Db, req: &NewRun, images: &[i64], actor: &str) -> Resul
 }
 
 const RUN_COLS: &str = "run_id, artikel_no, product_id, tool, params_json, source_sha, comfy_prompt_id, status, phase, \
-    error, output_path, actor, attempts, created_at, started_at, finished_at";
+    error, output_path, actor, attempts, created_at, started_at, finished_at, subject_entity, subject_id, outputs_json";
 
 fn run_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     let params_raw: String = r.get(4)?;
@@ -114,6 +123,13 @@ fn run_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "created_at": r.get::<_, String>(13)?,
         "started_at": r.get::<_, Option<String>>(14)?,
         "finished_at": r.get::<_, Option<String>>(15)?,
+        // the generalized subject (ADR 0026 step 2): 'products' + the product id for zwerk's runs,
+        // an app-neutral 'upload' + 0 for a run with no product at all.
+        "subject_entity": r.get::<_, String>(16)?,
+        "subject_id": r.get::<_, Option<i64>>(17)?,
+        // Process runs (e.g. `factorize`) list their produced files here ({frames, sheet}); NULL for a
+        // single-picture Graph run. `output_path` stays the primary result (the /view/{id} picture).
+        "outputs": r.get::<_, Option<String>>(18)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
     }))
 }
 
@@ -224,9 +240,9 @@ pub fn transform(db: &Db, data: &Path, req: &TransformReq, actor: &str) -> Resul
         let tx = c.transaction()?;
         let ts = now();
         tx.execute(
-            "INSERT INTO lab_runs (artikel_no, product_id, tool, params_json, source_sha, status, phase, actor, created_at, started_at, finished_at) \
-             VALUES (?, ?, 'flip', ?, ?, 'done', 'fertig', ?, ?, ?, ?)",
-            rusqlite::params![req.artikel_no, product_id, params.to_string(), source_sha, actor, ts, ts, ts],
+            "INSERT INTO lab_runs (artikel_no, product_id, tool, params_json, source_sha, status, phase, actor, created_at, started_at, finished_at, subject_entity, subject_id) \
+             VALUES (?, ?, 'flip', ?, ?, 'done', 'fertig', ?, ?, ?, ?, 'products', ?)",
+            rusqlite::params![req.artikel_no, product_id, params.to_string(), source_sha, actor, ts, ts, ts, product_id],
         )?;
         let id = tx.last_insert_rowid();
         let p = output_path(data, id);
@@ -275,6 +291,12 @@ fn abs(p: &Path) -> String {
 pub fn enqueue(db: &Db, req: &NewRun, actor: &str) -> Result<(i64, i64)> {
     let tool = crate::tools::resolve(&req.tool)
         .ok_or_else(|| anyhow!("unbekannter Modus '{}' (erlaubt: {})", req.tool, crate::tools::ids().join(", ")))?;
+    // ADR 0026: a tool may only run where an app actually offers it (today nothing checked this).
+    if let Some(app) = req.app.as_deref() {
+        if !tool.apps.contains(&app) {
+            bail!("Werkzeug '{}' ist für '{}' nicht freigeschaltet (erlaubt: {})", tool.id, app, tool.apps.join(", "));
+        }
+    }
     for (k, v) in [("target", &req.target), ("value", &req.value), ("extra", &req.extra)] {
         if let Some(s) = v {
             if too_long(s, MAX_TEXT) {
@@ -307,8 +329,20 @@ pub fn enqueue(db: &Db, req: &NewRun, actor: &str) -> Result<(i64, i64)> {
         }
     };
 
-    // 1. resolve the product, its source picture and the final prompt (all reads, no write yet).
-    let product_id = product_id_of(db, req.artikel_no)?;
+    // 1. resolve the SUBJECT (a product, or — for an app with no products — the caller's uploaded
+    //    file), its source picture and the final prompt (all reads, no write yet). `artikel_no == 0`
+    //    is the app-neutral "no product" marker (ADR 0026 step 2): the run's subject becomes
+    //    ('upload', 0) and its product_id 0. zwerk never sends 0, so its path is byte-for-byte
+    //    unchanged — same validation, same error messages, same rows.
+    let (product_id, subject_entity, subject_id): (i64, &str, i64) = if req.artikel_no == 0 {
+        if req.upload_sha.is_none() && req.from_run.is_none() {
+            bail!("ohne Produkt (artikel_no 0) braucht der Lauf ein hochgeladenes Bild (upload_sha)");
+        }
+        (0, "upload", 0)
+    } else {
+        let pid = product_id_of(db, req.artikel_no)?;
+        (pid, "products", pid)
+    };
     // from_run: the chain keeps the ORIGINAL source_sha, so "Bild ersetzen" still replaces the product
     // image the first run was made from; the worker reads the run's output instead.
     let source_sha = match req.from_run {
@@ -338,7 +372,9 @@ pub fn enqueue(db: &Db, req: &NewRun, actor: &str) -> Result<(i64, i64)> {
     };
 
     let mut params = Map::new();
-    let prompt: String = match tool.id {
+    // A Graph tool bakes a Klein prompt here; a Process tool (local, no ComfyUI) has none.
+    let prompt: String = if tool.backend == crate::tools::LabBackend::Graph {
+        match tool.id {
         // Nachbessern a Freisteller: same instruction, the box names the spot, the note says what is wrong
         "freisteller" if req.from_run.is_some() && bbox.is_some() => crate::graph::nobg_fix_prompt(req.prompt.as_deref().unwrap_or(""), bbox.as_ref()),
         "freisteller" => crate::graph::bg_prompt(req.no_wheels, req.mirror_clean),
@@ -367,6 +403,9 @@ pub fn enqueue(db: &Db, req: &NewRun, actor: &str) -> Result<(i64, i64)> {
                 crate::graph::color_prompt_direct(&target, &y, req.extra.as_deref().unwrap_or(""), bbox.as_ref())
             }
         }
+        }
+    } else {
+        String::new()
     };
     if too_long(&prompt, MAX_PROMPT) {
         bail!("prompt ist zu lang (max {MAX_PROMPT} Zeichen)");
@@ -392,11 +431,35 @@ pub fn enqueue(db: &Db, req: &NewRun, actor: &str) -> Result<(i64, i64)> {
     // the human's own words (edit request / Nachbessern note), shown on the queue tile; `prompt` is the full text
     params.insert("user_prompt".into(), req.prompt.clone().filter(|s| !s.trim().is_empty()).map(|s| json!(s.trim())).unwrap_or(Value::Null));
 
+    // A Process tool is a local CPU job: validate its own params (no Klein prompt) and record them.
+    if tool.backend == crate::tools::LabBackend::Process {
+        if req.upload_sha.is_none() {
+            bail!("Werkzeug '{}' braucht eine hochgeladene Modelldatei (upload_sha)", tool.id);
+        }
+        let directions = req.directions.unwrap_or(1);
+        if directions != 1 && directions != 8 {
+            bail!("directions muss 1 oder 8 sein, nicht {directions}");
+        }
+        let target_px = req.target_px.unwrap_or(256);
+        if !(16..=1024).contains(&target_px) {
+            bail!("target_px muss zwischen 16 und 1024 liegen, nicht {target_px}");
+        }
+        let post = req.post.clone().unwrap_or_else(|| "off".into());
+        if post != "off" && post != "palette" {
+            bail!("post muss 'off' oder 'palette' sein, nicht '{post}'");
+        }
+        params.insert("directions".into(), json!(directions));
+        params.insert("target_px".into(), json!(target_px));
+        params.insert("post".into(), json!(post));
+        // `model` names the run's uploaded file (its store sha); the worker stages that blob for Blender.
+        params.insert("model".into(), json!(source_sha.clone()));
+    }
+
     let (run_id, queue_position) = db.write(|c| {
         c.execute(
-            "INSERT INTO lab_runs (artikel_no, product_id, tool, params_json, source_sha, status, phase, actor, created_at) \
-             VALUES (?, ?, ?, ?, ?, 'pending', 'wartet', ?, ?)",
-            rusqlite::params![req.artikel_no, product_id, tool.id, json!(params).to_string(), source_sha, actor, now()],
+            "INSERT INTO lab_runs (artikel_no, product_id, tool, params_json, source_sha, status, phase, actor, created_at, subject_entity, subject_id) \
+             VALUES (?, ?, ?, ?, ?, 'pending', 'wartet', ?, ?, ?, ?)",
+            rusqlite::params![req.artikel_no, product_id, tool.id, json!(params).to_string(), source_sha, actor, now(), subject_entity, subject_id],
         )?;
         let id = c.last_insert_rowid();
         // position in the queue the human sees: everything ahead of (and including) this run
@@ -554,6 +617,29 @@ pub(crate) fn flatten_white(img: image::RgbaImage) -> image::RgbImage {
     }).collect()).expect("pixel count")
 }
 
+/// Only a run whose subject is a product can land on one (ADR 0037) — an upload run's result is
+/// its output file. Checked before `done_run_jpg`, so the hint wins over a missing file.
+/// The typed error lets the web layer answer 409; everywhere else it reads as its text.
+#[derive(Debug)]
+pub struct NoProductTarget(pub i64);
+impl std::fmt::Display for NoProductTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Lauf {} hat kein Produkt als Gegenstand — das Ergebnis ist die Ausgabedatei (Download).", self.0)
+    }
+}
+impl std::error::Error for NoProductTarget {}
+
+pub fn require_product_subject(db: &Db, run_id: i64) -> Result<()> {
+    let subj: String = db.read(|c| {
+        c.query_row("SELECT subject_entity FROM lab_runs WHERE run_id = ?", [run_id], |r| r.get::<_, String>(0))
+            .map_err(|_| anyhow!("Lauf {run_id} nicht gefunden"))
+    })?;
+    if subj != "products" {
+        return Err(NoProductTarget(run_id).into());
+    }
+    Ok(())
+}
+
 /// Read a run that finished, and turn its PNG into the JPEG zwerk stores (alpha flattened on white).
 fn done_run_jpg(db: &Db, data: &Path, run_id: i64) -> Result<(Value, Vec<u8>)> {
     let run = get_run(db, run_id)?;
@@ -596,6 +682,11 @@ pub fn apply_many(db: &Db, data: &Path, run_ids: &[i64], as_: &str, actor: &str)
     }
     if as_ == "cover" && run_ids.len() > 1 {
         bail!("cover geht nur mit einem Lauf");
+    }
+    // every run must have a product as its subject BEFORE anything is read or encoded (ADR 0037);
+    // `apply` delegates here, so both entry points answer with the hint, not "Ausgabedatei fehlt"
+    for &id in run_ids {
+        require_product_subject(db, id)?;
     }
     // encode every JPEG before taking the write lock
     let mut items = Vec::with_capacity(run_ids.len());
@@ -661,6 +752,7 @@ pub fn apply_many(db: &Db, data: &Path, run_ids: &[i64], as_: &str, actor: &str)
 /// assigns a new AD number and the core defaults; stock, price-independent workflow and every
 /// Notion/Shopify link stay behind. One batch, incl. the variant's picture.
 pub fn new_product(db: &Db, data: &Path, run_id: i64, name: Option<&str>, actor: &str) -> Result<Value> {
+    require_product_subject(db, run_id)?;
     let (run, jpg) = done_run_jpg(db, data, run_id)?;
     let src_id = run["product_id"].as_i64().ok_or_else(|| anyhow!("run {run_id} hat keine product_id"))?;
     let src_artikel = run["artikel_no"].as_i64().ok_or_else(|| anyhow!("run {run_id} hat keine artikel_no"))?;
@@ -811,4 +903,125 @@ pub fn paste_back(base: &Path, render: &[u8], b: &crate::graph::Box4, c: Option<
     let mut png = std::io::Cursor::new(Vec::new());
     out.write_to(&mut png, image::ImageFormat::Png)?;
     Ok(png.into_inner())
+}
+
+#[cfg(test)]
+mod subject_tests {
+    use super::*;
+
+    /// Temp DB with the core + lab schema and one fake file in the store — app-neutral: no app crate,
+    /// no `products` table, no domain rows (mirrors the worker tests' `setup`).
+    fn setup(tag: &str) -> (Db, PathBuf, String) {
+        crate::test_init();
+        let dir = std::env::temp_dir().join(format!("zwerk-lab-runs-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("zwerk.db")).unwrap();
+        let sha = format!("{tag}{}", "b".repeat(56 - tag.len()));
+        let path = Store::new(&dir).original_path(&sha, "png");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"source-png-bytes").unwrap();
+        db.write(|c| {
+            Ok(c.execute("INSERT INTO files (sha256, ext, mime, bytes, created_at) VALUES (?, 'png', 'image/png', 16, ?)", rusqlite::params![sha, now()])?)
+        })
+        .unwrap();
+        (db, dir, sha)
+    }
+
+    /// A run with no product at all: the subject is the caller's uploaded file, `product_id` is 0, and
+    /// the result file lives under the run dir — the module never needs a product to store or return a
+    /// result (ADR 0026 step 2).
+    #[test]
+    fn upload_run_has_no_product_an_app_neutral_subject_and_a_run_dir_output() {
+        let (db, dir, sha) = setup("upload");
+        let req = NewRun { artikel_no: 0, tool: "freisteller".into(), upload_sha: Some(sha.clone()), ..Default::default() };
+        let (id, pos) = enqueue(&db, &req, "tester").unwrap();
+        assert_eq!(pos, 1);
+        let run = get_run(&db, id).unwrap();
+        assert_eq!(run["status"], "pending");
+        assert_eq!(run["subject_entity"], "upload");
+        assert_eq!(run["subject_id"], 0);
+        assert_eq!(run["product_id"], 0);
+        assert_eq!(run["artikel_no"], 0);
+        assert_eq!(run["source_sha"], sha);
+        // the output path is product-free and under <data>/lab/runs/<run_id>/
+        let out = run["output_path"].as_str().map(PathBuf::from).unwrap_or_else(|| output_path(&dir, id));
+        assert!(out.ends_with(Path::new("lab").join("runs").join(id.to_string()).join("out.png")), "output under the run dir: {}", out.display());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A product-free run may never land on a product: `apply`, `apply_many` and `new_product` all
+    /// refuse with the download hint — and no output file exists, which proves the subject guard
+    /// runs before the output is read (ADR 0037; keys on the run, so it holds in BOTH apps).
+    #[test]
+    fn product_free_runs_refuse_every_apply_path() {
+        let (db, dir, sha) = setup("refuse");
+        let req = NewRun { artikel_no: 0, tool: "freisteller".into(), upload_sha: Some(sha), ..Default::default() };
+        let (id, _) = enqueue(&db, &req, "tester").unwrap();
+        for (what, err) in [
+            ("apply", apply(&db, &dir, id, "append", "tester").unwrap_err().to_string()),
+            ("apply_many", apply_many(&db, &dir, &[id], "append", "tester").unwrap_err().to_string()),
+            ("new_product", new_product(&db, &dir, id, None, "tester").unwrap_err().to_string()),
+        ] {
+            assert!(err.contains("kein Produkt als Gegenstand"), "{what} must hint the download: {err}");
+            assert!(!err.contains("Ausgabedatei fehlt"), "{what} must check the subject before the file: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `artikel_no = 0` with neither an upload nor a chained run is refused, app-neutral.
+    #[test]
+    fn upload_run_without_a_source_is_refused() {
+        let (db, dir, _sha) = setup("nofile");
+        let req = NewRun { artikel_no: 0, tool: "freisteller".into(), ..Default::default() };
+        let err = enqueue(&db, &req, "tester").unwrap_err().to_string();
+        assert!(err.contains("upload_sha"), "message names the missing upload: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Process tool (`factorize`) validates its OWN params (directions/target_px/post) instead of a
+    /// Klein prompt, needs an uploaded model, and is refused for an app that does not offer it.
+    #[test]
+    fn factorize_validates_its_params_and_the_app() {
+        let (db, dir, sha) = setup("factorize");
+        let base = NewRun {
+            artikel_no: 0,
+            tool: "factorize".into(),
+            upload_sha: Some(sha.clone()),
+            directions: Some(8),
+            target_px: Some(512),
+            post: Some("palette".into()),
+            app: Some("triebwerk".into()),
+            ..Default::default()
+        };
+        let (id, pos) = enqueue(&db, &base, "tester").unwrap();
+        assert_eq!(pos, 1, "factorize does not queue through tower-queue, but still reports position 1");
+        let run = get_run(&db, id).unwrap();
+        assert_eq!(run["status"], "pending");
+        assert_eq!(run["source_sha"], sha);
+        assert_eq!(run["params"]["directions"], 8);
+        assert_eq!(run["params"]["target_px"], 512);
+        assert_eq!(run["params"]["post"], "palette");
+        assert_eq!(run["params"]["model"], sha, "the model blob sha is recorded as the tool's param");
+
+        // omitted params fall back to the documented defaults
+        let (id2, _) = enqueue(&db, &NewRun { directions: None, target_px: None, post: None, ..base.clone() }, "tester").unwrap();
+        let r2 = get_run(&db, id2).unwrap();
+        assert_eq!(r2["params"]["directions"], 1);
+        assert_eq!(r2["params"]["target_px"], 256);
+        assert_eq!(r2["params"]["post"], "off");
+
+        // out-of-range / unknown values are refused
+        assert!(enqueue(&db, &NewRun { directions: Some(3), ..base.clone() }, "tester").is_err());
+        assert!(enqueue(&db, &NewRun { target_px: Some(8), ..base.clone() }, "tester").is_err());
+        assert!(enqueue(&db, &NewRun { target_px: Some(4096), ..base.clone() }, "tester").is_err());
+        assert!(enqueue(&db, &NewRun { post: Some("wave".into()), ..base.clone() }, "tester").is_err());
+        // a Process tool needs its uploaded model
+        assert!(enqueue(&db, &NewRun { upload_sha: None, ..base.clone() }, "tester").is_err());
+
+        // wrong app: factorize is offered only in triebwerk, not zwerk
+        let err = enqueue(&db, &NewRun { app: Some("zwerk".into()), ..base.clone() }, "tester").unwrap_err().to_string();
+        assert!(err.contains("nicht freigeschaltet"), "app check names the refusal: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

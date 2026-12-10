@@ -19,7 +19,7 @@ chrono.workspace = true
 image.workspace = true
 # random seed when a run does not pin one.
 rand.workspace = true
-# loopback HTTP to ComfyUI (:8188) and Strata (:8080) from the worker.
+# loopback HTTP to ComfyUI (:8188) and the model gate tw-gate (:8080) from the worker.
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -32,3 +32,7 @@ tower-core.workspace = true
 tower-files.workspace = true
 # kernel queue client (ADR 0016 §5): admission at tower-queued when the app's queue env var is on.
 tower-queue.workspace = true
+
+[dev-dependencies]
+# the HTTP route tests drive the module router in-process (`oneshot`) — same dep as mod-mail's tests.
+tower = { version = "0.5", features = ["util"] }

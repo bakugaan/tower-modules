@@ -2,7 +2,7 @@
 name = "mod-repos"
 edition.workspace = true
 version.workspace = true
-description = "Shared tower module: the repositories behind the app — version tooltip on the sidebar badge, overview + git history in the wiki (one instance per app)"
+description = "Shared tower module: the repositories behind the app — version tooltip on the header badge; wiki pages per repo (layer, crates, modules, dependencies, git history) through the kernel's WikiSource hook (one instance per app)"
 
 [features]
 # `web` (default, via the app's server) pulls the axum routes. No tables, no MCP tools.

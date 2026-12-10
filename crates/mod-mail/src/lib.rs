@@ -7,13 +7,17 @@
 //! Implemented here: the store (send ledger with folded-in Resend evidence, Custom queue, templates, run lock,
 //! settings), the renderer, the Resend transport behind [`Transport`], the Custom and Sent Out routes +
 //! background auto-recheck, the MCP tools, Follow-up + Overview (feature-flagged, over the host's
-//! [`FollowupSource`]), Newsletter (subscriber CSVs, writer spawn, local send log), the one-shot legacy import
+//! [`FollowupSource`]), Newsletter (recipients from the host's [`NewsletterSource`], else the subscriber CSVs;
+//! writer spawn; real send), the one-shot legacy import
 //! ([`legacy`]) and the UI tabs (EN + DE).
 //!
 //! Safety order of a send: VALIDATE → RENDER → CONFIRM (digest) → CLAIM (ledger) → SEND → RECORD. Live sending
 //! is off unless the instance's env flag (`ZWERK_MAIL_SEND` / `TW_MAIL_SEND`) is `on`.
 
+pub mod attachments;
 pub mod followup;
+pub mod imap;
+pub mod inbox;
 pub mod legacy;
 pub mod mcp;
 pub mod newsletter;
@@ -40,6 +44,7 @@ pub const PERMISSION: &str = "mail";
 pub const MIGRATIONS: &[Migration] = &[
     Migration { name: "001_init", sql: include_str!("../migrations/001_init.sql") },
     Migration { name: "002_newsletter_send", sql: include_str!("../migrations/002_newsletter_send.sql") },
+    Migration { name: "003_inbox", sql: include_str!("../migrations/003_inbox.sql") },
 ];
 
 /// UI + server-text language of an instance (ADR 0018).
@@ -71,20 +76,23 @@ pub struct Identity {
     pub logo: Option<PathBuf>,
     /// `alt` text of the logo image.
     pub logo_alt: String,
+    /// Custom template a row of this identity uses when the import names none (row and batch). Set by the
+    /// host's instance (template names are host data); `None` = the instance-wide `default` template.
+    pub default_template: Option<String>,
 }
 
 impl Identity {
     /// Philip Drozd <philip@zeitwerk-home.de>, red-signature logo.
     pub fn zeitwerk() -> Identity {
-        Identity { key: "zeitwerk".into(), from: "Philip Drozd <philip@zeitwerk-home.de>".into(), reply_to: Some("philip@zeitwerk-home.de".into()), logo: Some(PathBuf::from(ZEITWERK_LOGO)), logo_alt: "Zeitwerk Home".into() }
+        Identity { key: "zeitwerk".into(), from: "Philip Drozd <philip@zeitwerk-home.de>".into(), reply_to: Some("philip@zeitwerk-home.de".into()), logo: Some(PathBuf::from(ZEITWERK_LOGO)), logo_alt: "Zeitwerk Home".into(), default_template: None }
     }
     /// Zeitwerk Home <support@zeitwerk-home.de>, red-signature logo.
     pub fn support() -> Identity {
-        Identity { key: "support".into(), from: "Zeitwerk Home <support@zeitwerk-home.de>".into(), reply_to: Some("support@zeitwerk-home.de".into()), logo: Some(PathBuf::from(ZEITWERK_LOGO)), logo_alt: "Zeitwerk Home".into() }
+        Identity { key: "support".into(), from: "Zeitwerk Home <support@zeitwerk-home.de>".into(), reply_to: Some("support@zeitwerk-home.de".into()), logo: Some(PathBuf::from(ZEITWERK_LOGO)), logo_alt: "Zeitwerk Home".into(), default_template: None }
     }
     /// Philip Drozd <pdrozd@quintlabs.com>, no logo.
     pub fn quintlabs() -> Identity {
-        Identity { key: "quintlabs".into(), from: "Philip Drozd <pdrozd@quintlabs.com>".into(), reply_to: Some("pdrozd@quintlabs.com".into()), logo: None, logo_alt: String::new() }
+        Identity { key: "quintlabs".into(), from: "Philip Drozd <pdrozd@quintlabs.com>".into(), reply_to: Some("pdrozd@quintlabs.com".into()), logo: None, logo_alt: String::new(), default_template: None }
     }
 }
 
@@ -144,6 +152,33 @@ pub trait FollowupSource: Send + Sync {
     }
 }
 
+/// One mailable newsletter recipient from the host: address + display name (may be empty).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NewsletterRecipient {
+    pub email: String,
+    pub name: String,
+}
+
+/// Host-supplied newsletter list (ADR 0034 §5): when an instance has one, the Newsletter tab's list, check, send and
+/// "Abmelden" go through it and the Mailchimp CSV folder is ignored. zwerk: `clients` with `newsletter = 'Abonniert'`.
+/// Local `mail_nl_unsub` rows stay an exclusion on top of it.
+pub trait NewsletterSource: Send + Sync {
+    /// Every address the host allows to be mailed (consent given). mod-mail still lower-cases, validates and
+    /// de-duplicates them and drops local opt-outs. Called inside a read transaction.
+    fn recipients(&self, c: &rusqlite::Connection) -> anyhow::Result<Vec<NewsletterRecipient>>;
+    /// Record an opt-out in the host's data (through its write door, with `actor`). Returns how many host records
+    /// changed; 0 = the address is not in the host's data (mod-mail then keeps a local opt-out instead).
+    fn unsubscribe(&self, db: &Db, email: &str, actor: &str) -> anyhow::Result<usize>;
+    /// Per-status counts for the tab's chips, e.g. `[("Abonniert", 370), ("Abgemeldet", 52)]`. Empty = no chips.
+    fn counts(&self, _c: &rusqlite::Connection) -> anyhow::Result<Vec<(String, i64)>> {
+        Ok(vec![])
+    }
+    /// Short label of the source shown on the tab (e.g. "Kunden · Newsletter = Abonniert").
+    fn label(&self) -> String {
+        String::new()
+    }
+}
+
 /// An instance of the mail module — a config value (ADR 0022 §1).
 #[derive(Clone)]
 pub struct MailInstance {
@@ -153,6 +188,8 @@ pub struct MailInstance {
     pub features: Features,
     pub newsletter: NewsletterCfg,
     pub followup_source: Option<Arc<dyn FollowupSource>>,
+    /// Host newsletter list (ADR 0034); `None` = the CSV folder in `newsletter.subscriber_source` (or empty).
+    pub newsletter_source: Option<Arc<dyn NewsletterSource>>,
     /// Env var that turns live sending on (`"on"`), e.g. `ZWERK_MAIL_SEND`. Off by default.
     pub send_env: &'static str,
     /// Env var that allows Resend reads (Verify / auto-recheck) while sending is off, e.g. `ZWERK_MAIL_VERIFY`.
@@ -180,6 +217,7 @@ impl MailInstance {
             features: Features { followup: true, newsletter: true, overview: true },
             newsletter,
             followup_source,
+            newsletter_source: None,
             send_env: "ZWERK_MAIL_SEND",
             verify_env: "ZWERK_MAIL_VERIFY",
             fake_env: "ZWERK_MAIL_FAKE",
@@ -194,11 +232,25 @@ impl MailInstance {
             features: Features { followup: false, newsletter: true, overview: false },
             newsletter: NewsletterCfg::default(),
             followup_source: None,
+            newsletter_source: None,
             send_env: "TW_MAIL_SEND",
             verify_env: "TW_MAIL_VERIFY",
             fake_env: "TW_MAIL_FAKE",
             allowed_users: None,
         }
+    }
+    /// The same instance with a host newsletter list (ADR 0034): recipients + "Abmelden" come from the host.
+    pub fn with_newsletter_source(mut self, src: Arc<dyn NewsletterSource>) -> MailInstance {
+        self.newsletter_source = Some(src);
+        self
+    }
+    /// The same instance with `template` as the default custom template of identity `key` (a row of that
+    /// identity without a template renders with it). An unknown key is a no-op.
+    pub fn with_default_template(mut self, key: &str, template: &str) -> MailInstance {
+        for i in self.identities.iter_mut().filter(|i| i.key == key) {
+            i.default_template = Some(template.to_string());
+        }
+        self
     }
     /// The identity for a row: absent/empty → the default (first); unknown or not owned here → error.
     pub fn identity(&self, key: Option<&str>) -> anyhow::Result<&Identity> {
@@ -367,9 +419,9 @@ mod tests {
     fn module_shape() {
         let m = MailModule::with_transport(testutil::zeitwerk(), Arc::new(FakeTransport::new()));
         assert_eq!((m.id(), m.permission()), ("mail", Some("mail")));
-        assert_eq!(m.migrations().len(), 2);
+        assert_eq!(m.migrations().len(), 3);
         let names: Vec<_> = m.mcp_tools().iter().map(|t| t.name).collect();
-        assert_eq!(names, vec!["mail_draft", "mail_preview", "mail_send", "mail_test", "mail_status", "mail_sent_out"]);
+        assert_eq!(names, vec!["mail_draft", "mail_preview", "mail_send", "mail_test", "mail_status", "mail_sent_out", "mail_inbox", "mail_read", "mail_brief", "mail_attachments", "mail_inbox_sync"]);
         for t in m.mcp_tools() {
             let d = (t.def)();
             assert_eq!(d["name"], t.name);

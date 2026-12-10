@@ -36,7 +36,7 @@ pub fn tools() -> Vec<McpTool> {
             writer: true,
             def: || {
                 json!({"name": "lab_generate",
-                     "description": "Queue one Image Lab job (FLUX 3 Image Klein on the local GPU via ComfyUI) for a product: tool 'freisteller' = cut-out (product on pure white), 'bearbeiten' = apply the given prompt to the picture, 'umfaerben' = recolour one region (target) to hex/value. Asynchronous: returns a run_id at once; a run takes 1-3 min (Strata unload + engine start). Never mutates product images — use lab_apply / lab_new_product afterwards. Agents running ON the local Strata model must not poll lab_run in a loop (each run unloads Strata).",
+                     "description": "Queue one Image Lab job (FLUX 3 Image Klein on the local GPU via ComfyUI) for a product: tool 'freisteller' = cut-out (product on pure white), 'bearbeiten' = apply the given prompt to the picture, 'umfaerben' = recolour one region (target) to hex/value. Asynchronous: returns a run_id at once; a run takes 1-3 min (local model unload + engine start). Never mutates product images — use lab_apply / lab_new_product afterwards. Agents running ON the local chat model must not poll lab_run in a loop (each run unloads the local model).",
                      "inputSchema": {"type": "object",
                         "properties": {
                             "artikel_no": {"anyOf": [{"type": "integer"}, {"type": "string"}], "description": "Artikel-Nr. of the product: 1737 or \"AD-1737\""},
@@ -78,6 +78,10 @@ pub fn tools() -> Vec<McpTool> {
                     group: None,
                     no_wheels: a["no_wheels"].as_bool().unwrap_or(false),
                     mirror_clean: a["mirror_clean"].as_bool().unwrap_or(false),
+                    directions: a["directions"].as_i64(),
+                    target_px: a["target_px"].as_i64(),
+                    post: opt_str(a, "post"),
+                    app: None,
                 };
                 let (run_id, queue_position) = runs::enqueue(c.db, &req, c.actor)?;
                 Ok(json!({"run_id": run_id, "queue_position": queue_position,
@@ -89,7 +93,7 @@ pub fn tools() -> Vec<McpTool> {
             writer: false,
             def: || {
                 json!({"name": "lab_run",
-                     "description": "One Image Lab run by run_id: status (pending/running/done/error/cancelled), phase, error, and output_path once done. Read it once after the run should be over — do not poll in a loop (each generation competes with the local Strata model for the GPU).",
+                     "description": "One Image Lab run by run_id: status (pending/running/done/error/cancelled), phase, error, and output_path once done. Read it once after the run should be over — do not poll in a loop (each generation competes with the local chat model for the GPU).",
                      "inputSchema": {"type": "object", "properties": {"run_id": {"type": "integer"}}, "required": ["run_id"]}})
             },
             call: |c: &ToolCtx, a: &Value| {
@@ -120,7 +124,7 @@ pub fn tools() -> Vec<McpTool> {
             writer: true,
             def: || {
                 json!({"name": "lab_apply",
-                     "description": "Attach a finished Image Lab output to its product as a new image (stored as JPEG, alpha flattened on white): as='replace' REPLACES the product image the run was made from in place (same position; the old file stays in the store and Undo restores it; refused when the source was an upload that is no product image), as='cover' replaces image 1 the same way, as='append' adds it last. No image row is deleted. One undo batch; returns {batch, product_id, file}.",
+                     "description": "Attach a finished Image Lab output to its product as a new image (stored as JPEG, alpha flattened on white): as='replace' REPLACES the product image the run was made from in place (same position; the old file stays in the store and Undo restores it; refused when the source was an upload that is no product image), as='cover' replaces image 1 the same way, as='append' adds it last. No image row is deleted. One undo batch; returns {batch, product_id, file}. Läuft nur bei Läufen mit Produkt als Gegenstand — ein Upload-Lauf antwortet mit dem Hinweis auf die Ausgabedatei (Download).",
                      "inputSchema": {"type": "object",
                         "properties": {"run_id": {"type": "integer"}, "as": {"type": "string", "enum": ["replace", "cover", "append"]}},
                         "required": ["run_id", "as"]}})
@@ -136,7 +140,7 @@ pub fn tools() -> Vec<McpTool> {
             writer: true,
             def: || {
                 json!({"name": "lab_new_product",
-                     "description": "Create a colour-variant product from a finished Image Lab run: a new AD number, the output picture as its cover, and the parent's design fields copied (category, style, material, dimensions, weight, designer, manufacturer, origin, state, kind, description, extra_info, price, uvp, compare_price). Deliberately NOT copied: EK, Bestand, Shop/location, Progress, upload dates, Color, EN/SEO texts, Label, reserved, Notion/Shopify links. One undo batch.",
+                     "description": "Create a colour-variant product from a finished Image Lab run: a new AD number, the output picture as its cover, and the parent's design fields copied (category, style, material, dimensions, weight, designer, manufacturer, origin, state, kind, description, extra_info, price, uvp, compare_price). Deliberately NOT copied: EK, Bestand, Shop/location, Progress, upload dates, Color, EN/SEO texts, Label, reserved, Notion/Shopify links. One undo batch. Läuft nur bei Läufen mit Produkt als Gegenstand — ein Upload-Lauf antwortet mit dem Hinweis auf die Ausgabedatei (Download).",
                      "inputSchema": {"type": "object",
                         "properties": {"run_id": {"type": "integer"},
                                        "name": {"type": "string", "description": "optional; default \"<parent> – Farbvariante <hex>\""}},

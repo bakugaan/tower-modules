@@ -1,0 +1,95 @@
+X-Envelope-To: <support@zeitwerk-home.de>
+Authentication-Results: strato.com; dmarc=pass (p=NONE sp=NONE)
+ header.from="philipdrozd.com"; dkim=pass header.d="philipdrozd.com"
+ header.s="s1"; spf=pass smtp.mailfrom="philipdrozd.com"
+From: Philip Drozd <signup@philipdrozd.com>
+To: support@zeitwerk-home.de
+Subject: Fwd: Rechnung-000001/2026
+Date: Wed, 28 Oct 2026 13:22:20 +0100
+Message-ID: <fixture-03-private-forward-nested-pdf@example.com>
+References: <root-03-private-forward-nested-pdf@example.com>
+ <parent-03-private-forward-nested-pdf@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="b34020872-951376"
+
+--b34020872-951376
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+
+
+Anfang der weitergeleiteten Nachricht:
+
+Von: Kunde Muster <kunde3@example.com>
+Betreff: Anfrage Musterprodukt
+Datum: 27. Oktober 2026 um 16:44:12 MEZ
+An: Kunde Muster <signup@philipdrozd.com>
+
+Lorem ipsum dolor sit amet, Zeile 9 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 11 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 13 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 15 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 17 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+Lorem ipsum dolor sit amet, Zeile 19 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+Lorem ipsum dolor sit amet, Zeile 20 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =C3=
+=A4=C3=B6=C3=BC
+
+
+--b34020872-951376
+Content-Type: multipart/mixed; boundary="b11682118-955216"
+
+--b11682118-955216
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<html><head><style>p{margin:0}</style></head><body>
+<p>Anfang der weitergeleiteten Nachricht:</p>
+<p>Von: Kunde Muster</p>
+<p>Betreff: Anfrage Musterprodukt</p>
+<p>Datum: 27. Oktober 2026 um 16:44:12 MEZ</p>
+<p>An: Kunde Muster <signup@philipdrozd.com></p>
+<p>Lorem ipsum dolor sit amet, Zeile 5 =E2=80=93 Gr=C3=BC=C3=9Fe & Umlaute =
+=C3=A4=C3=B6=C3=BC</p>
+<br>
+<br>
+<br>
+</body></html>
+
+--b11682118-955216
+Content-Type: application/pdf
+Content-Transfer-Encoding: base64
+Content-Disposition: inline; filename="Dokument-000001.pdf"
+MIME-Version: 1.0
+
+JVBERi0xLjQKMSAwIG9iaiA8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4gZW5kb2Jq
+CjIgMCBvYmogPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFtdIC9Db3VudCAwID4+IGVuZG9iagp0cmFp
+bGVyIDw8IC9Sb290IDEgMCBSID4+CiUlRU9GCg==
+
+--b11682118-955216
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<html><head><style>p{margin:0}</style></head><body>
+<br>
+<br>
+<br>
+<br>
+</body></html>
+
+--b11682118-955216--
+
+--b34020872-951376--

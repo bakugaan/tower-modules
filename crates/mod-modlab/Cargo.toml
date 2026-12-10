@@ -1,0 +1,32 @@
+[package]
+name = "mod-modlab"
+edition.workspace = true
+version.workspace = true
+description = "Shared tower module: the #modlab playground shell — experiment grid, mounting, KV store, asset serving (ADR 0042, 0044); one instance per app, experiments in the app's own experiments crate"
+
+[features]
+# `web` (default) pulls the axum routes and the `Routes` type of experiment backends. An app's experiments crate
+# always enables it (its backends are axum routers); without it the module only contributes its migration.
+default = ["web"]
+web = ["dep:axum", "tower-core/web"]
+
+[dependencies]
+anyhow.workspace = true
+axum = { workspace = true, optional = true }
+chrono.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+toml.workspace = true
+# module contract (ADR 0006 / 0016): the kernel only — never another module crate, never an app crate.
+tower-core.workspace = true
+
+[build-dependencies]
+# embeds the test fixture `tests/fixtures/experiments/` (included only under cfg(test))
+modlab-embed = { path = "../modlab-embed" }
+
+[dev-dependencies]
+# the HTTP route tests drive the module router in-process (`oneshot`) — same dep as mod-lab's tests.
+tower = { version = "0.5", features = ["util"] }

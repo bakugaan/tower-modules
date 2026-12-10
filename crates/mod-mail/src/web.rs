@@ -86,9 +86,9 @@ fn fields_doc(inst: &MailInstance) -> Value {
         "mails[].cc": "optional address or comma-separated list",
         "mails[].bcc": "optional address or comma-separated list",
         "mails[].name": "optional full name; feeds {first_name}/{last_name}",
-        "mails[].subject": "optional subject override (skips the template)",
-        "mails[].body": "optional body override (skips the template)",
-        "mails[].template": "optional template name for this mail",
+        "mails[].subject": "optional subject: fills the template's {subject} slot when it has one, else overrides the template's subject line",
+        "mails[].body": "optional body text: fills the template's {body} slot when it has one (must not repeat the signature or contain {logo}), else replaces the template body",
+        "mails[].template": "optional template name for this mail (default: the batch template, else the identity's default template, else `default`)",
         "mails[].placeholders": "optional object of custom {token: value} pairs",
         "mails[].identity": format!("optional sending identity (one of {:?}, default `{}`); an unknown or foreign name lands the row in `error`", inst.identity_keys(), inst.identity_keys().first().copied().unwrap_or("")),
         "mails[].ref": "optional grouping ref",
@@ -702,7 +702,7 @@ async fn nl_unsub(State(s): State<St>, Extension(u): Extension<User>, h: HeaderM
     let remove = data["remove"].as_bool().unwrap_or(false);
     let note = data["note"].as_str().map(str::to_string);
     let st = s.clone();
-    blocking(move || st.host.db.write(|c| newsletter::unsub_set(c, &email, remove, &u.name, note.as_deref()))).await.map(Json)
+    blocking(move || newsletter::unsubscribe(&st.host.db, &st.inst, &email, remove, &u.name, note.as_deref())).await.map(Json)
 }
 
 /// The router (relative paths; the kernel nests it at `/api/m/mail`). Starts the auto-recheck task when a
@@ -710,6 +710,7 @@ async fn nl_unsub(State(s): State<St>, Extension(u): Extension<User>, h: HeaderM
 pub fn routes(host: Arc<Host>, inst: Arc<MailInstance>, transport: Arc<dyn Transport>) -> Router {
     let st = St { host, inst, transport };
     start_auto_recheck(&st);
+    start_inbox_sync(&st);
     router(st)
 }
 
@@ -766,6 +767,34 @@ pub fn router(st: St) -> Router {
         .route("/newsletter/unsub", post(nl_unsub))
         .route_layer(axum::middleware::from_fn_with_state(st.clone(), gate))
         .with_state(st)
+}
+
+/// Every 5 min: the read-only IMAP sync into `mail_inbox` (ADR 0035). Only when `MAIL_INBOX_SYNC=1` is set on the
+/// service (TriebWerk's unit; never a dev server), so the mailbox is polled by one instance.
+fn start_inbox_sync(st: &St) {
+    if !crate::inbox::sync_enabled() || tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let st = st.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let s2 = st.clone();
+            match tokio::task::spawn_blocking(move || crate::inbox::sync_live(&s2.host.db, &s2.host.data)).await {
+                Ok(Ok(v)) => {
+                    let added = v["added"].as_u64().unwrap_or(0);
+                    if added > 0 {
+                        tracing::info!("mail: inbox sync added {added}");
+                    }
+                }
+                // the error text never contains the credential (imap::Client scrubs it)
+                Ok(Err(e)) => tracing::warn!("mail: inbox sync failed: {e}"),
+                Err(e) => tracing::warn!("mail: inbox sync panicked: {e}"),
+            }
+        }
+    });
 }
 
 /// Every 60 s: verify the oldest ≤ 25 non-terminal ledger ids. Only when Resend reads are allowed (send flag

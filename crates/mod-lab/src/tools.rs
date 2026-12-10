@@ -21,7 +21,8 @@ pub struct LabTool {
     pub label_key: &'static str,
     /// Parameter names this tool reads (subset of the run's fields).
     pub params: &'static [&'static str],
-    /// Apps that offer this tool. `zwerk` today; TriebWerk opts in per entry.
+    /// Apps that offer this tool. Every app that instantiates the module opts in per entry
+    /// (`zwerk` for all three; TriebWerk so far only for the cutout).
     pub apps: &'static [&'static str],
     /// Which engine runs it.
     pub backend: LabBackend,
@@ -33,7 +34,7 @@ pub const TOOLS: &[LabTool] = &[
         id: "freisteller",
         label_key: "lab.tool.freisteller",
         params: &["no_wheels", "mirror_clean", "prompt"],
-        apps: &["zwerk"],
+        apps: &["zwerk", "triebwerk"],
         backend: LabBackend::Graph,
     },
     LabTool {
@@ -49,6 +50,16 @@ pub const TOOLS: &[LabTool] = &[
         params: &["target", "value", "hex", "extra"],
         apps: &["zwerk"],
         backend: LabBackend::Graph,
+    },
+    LabTool {
+        // A Process tool: a headless Blender run (tools/factorize/rig.py) turning an uploaded 3D
+        // model into directional sprites. No ComfyUI, no GPU, no queue — the worker runs it locally.
+        // TriebWerk-only for now; the model is the run's uploaded file (source_sha), not a product.
+        id: "factorize",
+        label_key: "lab.tool.factorize",
+        params: &["model", "directions", "seed", "target_px", "post"],
+        apps: &["triebwerk"],
+        backend: LabBackend::Process,
     },
 ];
 

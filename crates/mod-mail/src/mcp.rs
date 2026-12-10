@@ -5,10 +5,11 @@
 use crate::send::{self, TestReq};
 use crate::store::{self, KIND_CUSTOM};
 use crate::transport::{ResendTransport, Transport};
-use crate::{MailInstance, sentout};
+use crate::{MailInstance, attachments, inbox, sentout};
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use tower_core::Db;
 use tower_core::module::{McpTool, ToolCtx};
@@ -22,12 +23,17 @@ fn transport() -> Arc<dyn Transport> {
     TRANSPORT.get().cloned().unwrap_or_else(|| Arc::new(ResendTransport::default()))
 }
 
+/// The MCP session's role (`<prefix>_MCP_ROLE=writer`), the same variable `tower-mcp` reads.
+fn mcp_writer() -> bool {
+    std::env::var(tower_core::app::env("MCP_ROLE")).map(|v| v == "writer").unwrap_or(false)
+}
+
 fn obj(props: Value, required: &[&str]) -> Value {
     json!({"type": "object", "properties": props, "required": required})
 }
 
 fn def_draft() -> Value {
-    json!({"name": "mail_draft", "description": "Import one or more mails into the Custom queue (NEVER sends). Payload {template?, mails:[{id?, to, cc?, bcc?, name?, subject?, body?, template?, placeholders?, identity?, ref?, attachments?, in_reply_to?, references?, quote_text?, quote_attribution?}]}. Re-importing an id updates a ready/error row, never a sent one. Returns per-row state (ready/error) and errors.",
+    json!({"name": "mail_draft", "description": "Import one or more mails into the Custom queue (NEVER sends). Payload {template?, mails:[{id?, to, cc?, bcc?, name?, subject?, body?, template?, placeholders?, identity?, ref?, attachments?, in_reply_to?, references?, quote_text?, quote_attribution?}]}. Without `template` (row or batch) the identity's default template is used. `subject`/`body` fill the template's {subject}/{body} slots when it has them (so the signature comes from the template), else they override it; never set them in placeholders as well. A body that repeats the template's signature block (2+ consecutive signature lines) or contains {logo} lands in error — end the body at the sign-off. Re-importing an id updates a ready/error row, never a sent one. Returns per-row state (ready/error) and errors.",
            "inputSchema": obj(json!({"template": {"type": "string"}, "mails": {"type": "array", "items": {"type": "object"}}}), &["mails"])})
 }
 fn def_preview() -> Value {
@@ -44,6 +50,26 @@ fn def_test() -> Value {
 }
 fn def_status() -> Value {
     json!({"name": "mail_status", "description": "Mail instance status: identities, whether sending is on, Custom queue counts, the last/current Custom run.",
+           "inputSchema": obj(json!({}), &[])})
+}
+fn def_inbox() -> Value {
+    json!({"name": "mail_inbox", "description": "List synced mail (read-only copy of support@zeitwerk-home.de, newest first): id, date (UTC), account (zeitwerk/quintlabs/private), from, real_from (the author inside a forward), subject, has_attachments, unread. No `account` = every account; `account: \"zeitwerk\"` (or quintlabs/private) narrows it (/mail <account>). `since`: 7d / 24h / YYYY-MM-DD / ISO. `mailbox`: INBOX (default), \"Sent Items\" or all. Reads the local table only; call mail_inbox_sync for a fresh copy (last_sync shows its age).",
+           "inputSchema": obj(json!({"account": {"type": "string"}, "since": {"type": "string"}, "limit": {"type": "integer"}, "unread_only": {"type": "boolean"}, "mailbox": {"type": "string"}}), &[])})
+}
+fn def_read() -> Value {
+    json!({"name": "mail_read", "description": "One synced mail by its mail_inbox id: headers (from, real_from for forwards, to, cc, subject, date), Message-ID, In-Reply-To, References (for a threaded reply via mail_draft), the attachment list and the plain body trimmed to max_chars (default 20000). Never changes the mailbox.",
+           "inputSchema": obj(json!({"id": {"type": "integer"}, "max_chars": {"type": "integer"}}), &["id"])})
+}
+fn def_brief() -> Value {
+    json!({"name": "mail_brief", "description": "Review window of INBOX: every mail since the stored brief cursor (or `days` back; first run 7 days), as text blocks (ID, ACCOUNT, DATE, FROM, SUBJECT, REAL SENDER/SUBJECT for forwards, body) with bodies shrunk along 3000/2000/1500/1200/1000/800 chars to fit max_chars (default 30000). The cursor advances only on an unfiltered run with advance not false; `account` narrows without moving it. The domain-log tail is not included (read it from the vault).",
+           "inputSchema": obj(json!({"account": {"type": "string"}, "days": {"type": "number"}, "max_chars": {"type": "integer"}, "advance": {"type": "boolean"}}), &[])})
+}
+fn def_attachments() -> Value {
+    json!({"name": "mail_attachments", "description": "Attachments of one synced mail with the attachment-gate verdict (authenticated + trusted sender, not a forward, PDF/PNG/JPEG with matching magic bytes, no double extension, no PDF active content, ≤25 MB): '' = downloadable, else the reason. save:true (writer) also scans each passing file with ClamAV and stores ONLY clean, approved files in the app's file store, returning @<app>/file:<sha> tokens; scanner missing or signatures older than 3 days refuses the save.",
+           "inputSchema": obj(json!({"id": {"type": "integer"}, "save": {"type": "boolean"}}), &["id"])})
+}
+fn def_inbox_sync() -> Value {
+    json!({"name": "mail_inbox_sync", "description": "Fetch new mail now from the IMAP server into the local copy (INBOX + Sent Items), strictly read-only on the mailbox (EXAMINE + BODY.PEEK[]: no flags, moves or deletes). Idempotent; up to 600 messages per run (remaining > 0 → call again). Returns per-folder counts.",
            "inputSchema": obj(json!({}), &[])})
 }
 fn def_sent_out() -> Value {
@@ -92,6 +118,52 @@ pub fn sent_out(db: &Db, inst: &MailInstance, a: &Value) -> Result<Value> {
     db.read(|c| sentout::history(c, inst.lang, a["category"].as_str().unwrap_or("all"), a["q"].as_str().unwrap_or(""), a["limit"].as_i64().unwrap_or(50), a["offset"].as_i64().unwrap_or(0)))
 }
 
+// ── inbox (ADR 0035): read tools query mail_inbox only; mail_inbox_sync is the one network call ───────────────────
+
+pub fn inbox_list(db: &Db, a: &Value) -> Result<Value> {
+    db.read(|c| inbox::list(c, a))
+}
+
+pub fn inbox_read(db: &Db, a: &Value) -> Result<Value> {
+    db.read(|c| inbox::read(c, a))
+}
+
+pub fn inbox_brief(db: &Db, a: &Value) -> Result<Value> {
+    inbox::brief(db, a)
+}
+
+/// `mail_attachments`: verdicts from the stored raw .eml; `save` runs the full gate + ClamAV and stores into
+/// tower-files (needs the writer role — enforced in [`tools`] by refusing `save` for a reader call path).
+pub fn inbox_attachments(db: &Db, data: &Path, a: &Value, may_save: bool) -> Result<Value> {
+    let id = a["id"].as_i64().or_else(|| a["id"].as_str().and_then(|s| s.trim().parse().ok())).ok_or_else(|| anyhow!("id (mail_inbox id, integer) required"))?;
+    let save = a["save"].as_bool().unwrap_or(false);
+    let (row, cfg) = db.read(|c| Ok((inbox::get_row(c, id)?, attachments::gate_cfg(c)?)))?;
+    let row = row.ok_or_else(|| anyhow!("no mail with id {id} (not found)"))?;
+    if row.attachments.is_empty() {
+        return Ok(json!({"id": id, "attachments": [], "note": "no attachments"}));
+    }
+    let sha = row.raw_sha.clone().ok_or_else(|| anyhow!("mail {id} has no stored raw message"))?;
+    let path = tower_files::Store::new(data).original_path(&sha, "eml");
+    let raw = std::fs::read(&path).map_err(|e| anyhow!("raw message of mail {id} not readable ({e})"))?;
+    if !save {
+        let pre = attachments::precheck(&cfg, &raw, &row.attachments);
+        let list: Vec<Value> = pre.iter().map(|(x, why)| json!({"name": x.name, "mime": x.mime, "size": x.size, "inline": x.inline, "downloadable": why.is_empty(), "reason": why})).collect();
+        let scanner = match attachments::scanner() { Ok(s) => json!({"ok": true, "bin": s.bin, "daemon": s.daemon}), Err(e) => json!({"ok": false, "reason": e}) };
+        return Ok(json!({"id": id, "attachments": list, "scanner": scanner}));
+    }
+    if !may_save {
+        return Err(anyhow!("save needs the writer role"));
+    }
+    let app = tower_core::app::get().name;
+    let q = data.join("mail-quarantine");
+    let r = db.write(|c| attachments::save(c, data, app, &cfg, &raw, &row.attachments, &q))?;
+    Ok(json!({"id": id, "saved": r.iter().filter(|x| x["saved"] == true).count(), "attachments": r}))
+}
+
+pub fn inbox_sync(db: &Db, data: &Path) -> Result<Value> {
+    inbox::sync_live(db, data)
+}
+
 fn inst() -> Result<Arc<MailInstance>> {
     crate::process_instance()
 }
@@ -104,6 +176,13 @@ pub fn tools() -> Vec<McpTool> {
         McpTool { name: "mail_test", writer: true, def: def_test, call: |c: &ToolCtx, a: &Value| test_tool(c.db, &*inst()?, transport().as_ref(), a) },
         McpTool { name: "mail_status", writer: false, def: def_status, call: |c: &ToolCtx, _a: &Value| status(c.db, &*inst()?) },
         McpTool { name: "mail_sent_out", writer: false, def: def_sent_out, call: |c: &ToolCtx, a: &Value| sent_out(c.db, &*inst()?, a) },
+        McpTool { name: "mail_inbox", writer: false, def: def_inbox, call: |c: &ToolCtx, a: &Value| inbox_list(c.db, a) },
+        McpTool { name: "mail_read", writer: false, def: def_read, call: |c: &ToolCtx, a: &Value| inbox_read(c.db, a) },
+        McpTool { name: "mail_brief", writer: false, def: def_brief, call: |c: &ToolCtx, a: &Value| inbox_brief(c.db, a) },
+        // listing is a read; `save: true` writes files — the kernel offers writer tools to writers only, so the save
+        // path is refused unless the session's role is writer (read from the same env the kernel uses)
+        McpTool { name: "mail_attachments", writer: false, def: def_attachments, call: |c: &ToolCtx, a: &Value| inbox_attachments(c.db, c.data, a, mcp_writer()) },
+        McpTool { name: "mail_inbox_sync", writer: true, def: def_inbox_sync, call: |c: &ToolCtx, _a: &Value| inbox_sync(c.db, c.data) },
     ]
 }
 

@@ -16,6 +16,9 @@ axum = { workspace = true, optional = true }
 base64.workspace = true
 chrono.workspace = true
 hex.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+mail-parser.workspace = true
 regex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -26,6 +29,8 @@ tracing.workspace = true
 ureq.workspace = true
 # module contract (ADR 0006 / 0016): the kernel only — never an app crate, never another module crate
 tower-core.workspace = true
+# content-addressed store for raw .eml + saved attachments (kernel helper crate)
+tower-files.workspace = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

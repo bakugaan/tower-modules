@@ -1,13 +1,23 @@
-/* mod-lab Image Lab module UI (crate mod-lab, ADR 0006 / 0026) — the cockpit overlay.
+/* mod-lab Image Lab module UI (crate mod-lab, ADR 0006 / 0026 / 0029) — the cockpit PAGE.
    Served inside /modules.js after app.js and views.js, so it uses their globals:
-   h, api, toast, fail, openDetail, M. Module scripts run BEFORE the core boot(), so the
-   deep link #lab=<artikel_no> is captured at script-load time; after the core finished
-   booting (it rewrites the hash), we resolve the AD number and open the cockpit anyway.
+   h, api, toast, fail, openDetail, openIn, pageHash, renderSide, renderCrumbs, closeDetail, S, M.
 
-   Full-viewport overlay over the current page: source strip (product images + own upload),
-   tool tabs come from the module's tool registry (GET /api/m/lab/tools; German fallback labels here), instant mirror buttons + px/data size under the stage
+   A kernel page (ADR 0029 §4), never an overlay: the title goes to #title, the engine pill and the
+   "AD-<nr>" back link to #bar, the cockpit to #view — the main nav stays visible in the base window,
+   and in a utility window the kernel hides it. Addresses: #lab (upload), #lab&nr=<AD>[&img=<i>],
+   #lab&ids=<row ids> (a set); the legacy #lab=<nr> is redirected at script load. Leaving = any other
+   page / entity (the kernel replaces #view; the cockpit tears itself down — timer, keys, listeners).
+
+   The cockpit: source strip (product images + own upload),
+   tool tabs come from the module's tool registry (GET /api/m/lab/tools; labels from the kernel i18n), instant mirror buttons + px/data size under the stage
    (POST /transform, GET /info — no engine), queue tiles polling GET runs every 2 s
    (runs started via MCP show up too), Stop / JPG / PNG / Apply / new colour product.
+
+   The front door is the instance's surface (ADR 0037; GET /api/m/lab/surface → rows | page | rows+page):
+   rows — the two product row actions open #lab&nr= / #lab&ids=, the bare page is deep-link only;
+   page — `lab` sits in the app's nav (no products table); rows+page (zwerk) — both doors at once.
+   Bare #lab is always the upload cockpit: every run an upload run, no apply / new product — an
+   upload run's result is its output file (the server refuses apply by the run's subject).
    Behaviour ported from hermes-web's imagelab.js (swatch = mean colour of the central 60 %,
    white plate); restyled on zwerk's app.css tokens. No inline handlers (CSP). */
 (function () {
@@ -25,52 +35,51 @@
   }
   const K = id => (KEYS && KEYS.display(id)) || id;
 
-  // ── deep link: captured NOW (before boot() rewrites the hash) ───────────────────────────────
-  const LAB_HASH = (location.hash || '').match(/^#lab=(\d+)$/);
-  // a broken lab hash (e.g. "#lab=undefined" bookmarked/reloaded from 0.6.0) is dropped at load
-  if (!LAB_HASH && /^#lab=/.test(location.hash || '')) history.replaceState(null, '', location.pathname + location.search);
+  // ── legacy deep link #lab=<nr> → #lab&nr=<nr> (before the kernel's boot reads the page address) ──
+  {
+    const m = (location.hash || '').match(/^#lab=(\d+)(&wt=new)?$/);
+    if (m) history.replaceState(null, '', '#lab&nr=' + m[1] + (m[2] || ''));
+    // a broken lab hash (e.g. "#lab=undefined" bookmarked/reloaded from 0.6.0) is dropped at load
+    else if (/^#lab=/.test(location.hash || '')) history.replaceState(null, '', location.pathname + location.search);
+  }
 
   // Tool registry (ADR 0026): the ids and their i18n keys come from GET /api/m/lab/tools at load time.
-  // These German labels are zwerk's own translation of the keys — and the fallback while the fetch is in
-  // flight or fails (TriebWerk serves its own labels for the same keys).
-  const LAB_I18N = { 'lab.tool.freisteller': 'Freisteller', 'lab.tool.bearbeiten': 'Bearbeiten', 'lab.tool.umfaerben': 'Umfärben' };
+  // Labels resolve through the kernel's global t() so each app renders them in its own UI language
+  // (the kernel serves ui/i18n.js — the de/en table — before /modules.js); the id-only list below keeps
+  // the tabs painting while the fetch is in flight or fails.
   const LAB_TOOLS_FALLBACK = [
     { id: 'freisteller', label_key: 'lab.tool.freisteller' },
     { id: 'bearbeiten', label_key: 'lab.tool.bearbeiten' },
     { id: 'umfaerben', label_key: 'lab.tool.umfaerben' },
+    { id: 'factorize', label_key: 'lab.tool.factorize' },
   ];
   let LAB_TOOLS = LAB_TOOLS_FALLBACK;
-  let MODE_LABEL = Object.assign({}, LAB_I18N);   // i18n key → label, refilled by tool id below
-  const labelOf = t => LAB_I18N[t.label_key] || t.id;
+  let MODE_LABEL = {};                        // tool id → label, refilled by useTools below
   // tile labels only (the tabs are the registry); `flip` = instant local mirror, no engine
-  let RUN_LABEL = Object.assign({}, MODE_LABEL, { flip: 'Gespiegelt' });
+  let RUN_LABEL = { flip: 'Gespiegelt' };
   // paint MODE_LABEL/RUN_LABEL from whatever tool list we have (registry or fallback)
   function useTools(list) {
     if (!Array.isArray(list) || !list.length) return;
     LAB_TOOLS = list;
     MODE_LABEL = {}; RUN_LABEL = { flip: 'Gespiegelt' };
-    LAB_TOOLS.forEach(t => { MODE_LABEL[t.id] = labelOf(t); RUN_LABEL[t.id] = labelOf(t); });
+    LAB_TOOLS.forEach(tool => { const lbl = t(tool.label_key) || tool.id; MODE_LABEL[tool.id] = lbl; RUN_LABEL[tool.id] = lbl; });
   }
   useTools(LAB_TOOLS_FALLBACK);
-  api('/api/m/lab/tools?app=zwerk').then(d => { useTools(d && d.tools); if (U && U.rebuildTabs) U.rebuildTabs(); }).catch(() => {});
+  api('/api/m/lab/tools').then(d => { useTools(d && d.tools); if (U && U.rebuildTabs) U.rebuildTabs(); }).catch(() => {});
   const OP_LABEL = { flip_h: '⇋ horizontal', flip_v: '⇵ vertikal' };
   const STATUS_LABEL = { pending: 'wartend', running: 'läuft', done: 'fertig', error: 'Fehler', cancelled: 'abgebrochen' };
 
   // ── styles (one injected <style>; style-src 'unsafe-inline' allows this) ────────────────────
   const CSS = `
-.lab-overlay { position: fixed; inset: 0; z-index: 1000; background: var(--bg); color: var(--ink);
+.lab-page { position: absolute; inset: 0; background: var(--bg); color: var(--ink);
   display: flex; flex-direction: column; }
-/* core toasts (z 70) must show above the cockpit, or every Starten/apply message is invisible */
-#toast { z-index: 1100; }
 .lab-tile.deleting { opacity: .45; pointer-events: none; transition: opacity .15s; }
 .lab-gomsg { font-size: var(--fs-sm2); margin: 0; min-height: 18px; color: var(--muted); }
 .lab-gomsg.ok { color: var(--ok); } .lab-gomsg.warn { color: var(--warn); } .lab-gomsg.err { color: var(--bad); }
-.lab-head { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
-.lab-title { font-size: var(--fs-xl); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.lab-pill { font: var(--fs-xs) var(--font-mono); padding: 2px 8px; border-radius: 3px; border: 1px solid var(--line-strong);
+.lab-pill { font: var(--fs-xs) var(--font-mono); padding: 2px 8px; border-radius: var(--radius); border: 1px solid var(--line-strong);
   color: var(--muted); white-space: nowrap; }
 .lab-pill.off { color: var(--bad); } .lab-pill.on { color: var(--ok); } .lab-pill.busy { color: var(--warn); }
-.lab-close { flex: none; }
+.lab-back { flex: none; }
 .lab-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 320px 1fr 400px; }
 .lab-left { border-right: 1px solid var(--line); overflow-y: auto; padding: 10px; display: flex;
   flex-direction: column; gap: 10px; min-width: 0; }
@@ -83,6 +92,9 @@
 .lab-src-none { height: 76px; display: flex; align-items: center; justify-content: center; font-size: var(--fs-2xs);
   color: var(--faint); background: var(--well); }
 .lab-src img { width: 100%; height: 76px; object-fit: cover; display: block; background: var(--well); }
+/* an uploaded 3D model has no thumbnail: a 3D chip + its size, never a broken <img> */
+.lab-src.model { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; height: 76px; background: var(--well); }
+.lab-src-3d { font: 600 var(--fs-lg) var(--font-mono); color: var(--accent-ink); }
 .lab-drop { border: 1px dashed var(--line-strong); border-radius: var(--radius); padding: 10px; text-align: center;
   color: var(--muted); cursor: pointer; font-size: var(--fs-sm); }
 .lab-drop.over { border-color: var(--accent); color: var(--accent-ink); background: var(--accent-wash); }
@@ -94,7 +106,7 @@
 .lab-in, .lab-ta { background: var(--well); border: 1px solid var(--line-strong); border-radius: var(--radius);
   padding: 4px 8px; min-width: 0; width: 100%; }
 .lab-colorrow { display: flex; align-items: center; gap: 6px; }
-.lab-swatch { width: 22px; height: 22px; border-radius: 3px; border: 1px solid var(--line-strong); flex: none;
+.lab-swatch { width: 22px; height: 22px; border-radius: var(--radius); border: 1px solid var(--line-strong); flex: none;
   background: transparent; }
 .lab-adv summary { cursor: pointer; font-size: var(--fs-sm); color: var(--muted); }
 .lab-advrow { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
@@ -108,7 +120,7 @@
 .lab-stageview { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 10px; position: relative; }
 .lab-stage-img.boxable { cursor: crosshair; touch-action: none; user-select: none; }
 .lab-box { position: absolute; border: 2px solid var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent);
-  pointer-events: none; border-radius: 2px; }
+  pointer-events: none; border-radius: var(--radius); }
 .lab-stage-img { max-width: 100%; max-height: 100%; object-fit: contain; display: block; border-radius: var(--radius); }
 .lab-stage-img.on-white { background-color: #fff; } /* stays white in both themes: judge it against shipping */
 .lab-stage-empty { text-align: center; color: var(--muted); padding: 24px; }
@@ -119,12 +131,12 @@
   border-radius: var(--radius); padding: 8px; background: var(--surface); }
 .lab-tile.done { cursor: pointer; }
 .lab-tile.sel { border-color: var(--accent); }
-.lab-thumb { width: 76px; height: 76px; flex: none; background: #fff; border-radius: 3px; }
+.lab-thumb { width: 76px; height: 76px; flex: none; background: #fff; border-radius: var(--radius); }
 .lab-thumb img { width: 76px; height: 76px; object-fit: contain; display: block; }
 .lab-tinfo { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .lab-trow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .lab-time { font: var(--fs-xs) var(--font-mono); color: var(--muted); }
-.lab-chip { font-size: var(--fs-xs); padding: 1px 7px; border-radius: 3px; }
+.lab-chip { font-size: var(--fs-xs); padding: 1px 7px; border-radius: var(--radius); }
 .lab-st-pending, .lab-st-running { background: var(--warn); color: var(--bg); }
 .lab-st-done { background: var(--ok); color: var(--bg); }
 .lab-st-error { background: var(--bad); color: var(--bg); }
@@ -142,13 +154,13 @@
 .lab-multi { font-size: var(--fs-sm); color: var(--accent-ink); }
 .lab-gtile { flex-direction: column; gap: 6px; }
 .lab-gthumbs { display: flex; flex-wrap: wrap; gap: 4px; }
-.lab-gthumb { position: relative; width: 64px; height: 64px; background: #fff; border-radius: 3px; border: 2px solid transparent; cursor: pointer; }
+.lab-gthumb { position: relative; width: 64px; height: 64px; background: #fff; border-radius: var(--radius); border: 2px solid transparent; cursor: pointer; }
 .lab-gthumb img { width: 100%; height: 100%; object-fit: contain; display: block; }
 .lab-gthumb.sel { border-color: var(--accent); }
 .lab-gthumb.out img { opacity: .3; }
 .lab-gthumb.wait { display: flex; align-items: center; justify-content: center; font: var(--fs-2xs) var(--font-mono); color: var(--muted); background: var(--well); cursor: default; }
 .lab-gthumb.err { color: var(--bad); }
-.lab-gpick { position: absolute; top: 2px; right: 2px; width: 18px; height: 18px; border-radius: 3px; border: 1px solid var(--line-strong);
+.lab-gpick { position: absolute; top: 2px; right: 2px; width: 18px; height: 18px; border-radius: var(--radius); border: 1px solid var(--line-strong);
   background: var(--surface); color: var(--ok); font-size: var(--fs-sm); line-height: 16px; text-align: center; padding: 0; cursor: pointer; }
 .lab-gthumb.out .lab-gpick { color: var(--bad); }
 .lab-multigrid { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; align-content: center; max-height: 100%; overflow: auto; }
@@ -165,8 +177,7 @@
   .lab-left { overflow: visible; border-right: 0; border-bottom: 1px solid var(--line); }
   .lab-main { min-height: 0; }
   .lab-stageview { height: 62vh; min-height: 260px; flex: none; }
-  .lab-queue { overflow: visible; max-height: none; border-left: 0; border-top: 1px solid var(--line); }
-  .lab-head { padding: 6px 8px; gap: 6px; } .lab-title { font-size: var(--fs-md); } }
+  .lab-queue { overflow: visible; max-height: none; border-left: 0; border-top: 1px solid var(--line); } }
 `;
   if (!document.getElementById('lab-css')) {
     const style = h('style', { id: 'lab-css' });
@@ -185,9 +196,9 @@
   // ── the single open cockpit (null = closed) ──────────────────────────────────────────────────
   let U = null;
 
-  // Esc closes; P flips the stage between a result and its original; ⌘/Strg+A selects every product image (not while typing)
+  // A page never closes on Esc (ADR 0029; in a utility window the kernel's Esc / ⌘W close the window).
+  // P flips the stage between a result and its original; ⌘/Strg+A selects every product image (not while typing)
   function escKey(e) {
-    if (e.key === 'Escape') { closeLab(true); return; }
     if ((e.key === 'a' || e.key === 'A') && (e.ctrlKey || e.metaKey) && !e.altKey && U && U.selectAll) {
       const t = e.target;
       if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
@@ -211,30 +222,18 @@
     }
   }
 
-  // nav = user close (Esc / ✕): step back over the history entry the open pushed, so the browser /
-  // mouse Back button and Esc land on the same page; popstate then tears down. Without nav (switch
-  // inside a set, new product → detail) the entry is rewritten in place instead.
-  function closeLab(nav) {
-    if (!U) return;
-    if (nav === true && history.state && history.state.zwlab) { history.back(); return; }
-    teardown(true);
-  }
-  function teardown(restore) {
-    clearInterval(U.timer);
-    document.removeEventListener('keydown', escKey);
-    if (U.onUndone) document.removeEventListener('zw:undone', U.onUndone);
-    U.el.remove();
-    // never restore a stale lab hash (e.g. "#lab=undefined" left over from 0.6.0) — drop it instead
-    const back = /^#lab=/.test(U.prevHash || '') ? location.pathname + location.search : U.prevHash;
-    if (restore) history.replaceState(null, '', back);
+  // The page is left when another page / entity takes #view (the kernel calls the next page's show):
+  // stop the poll, the key handler and the undo listener — nothing may keep running after the page.
+  function teardown() {
+    const st = U; if (!st) return;
     U = null;
+    clearInterval(st.timer);
+    if (st.mo) st.mo.disconnect();
+    document.removeEventListener('keydown', escKey);
+    if (st.onUndone) document.removeEventListener('zw:undone', st.onUndone);
+    if (st.el && st.el.isConnected) st.el.remove();
   }
-  // Back (button, mouse, Alt+←) leaves the lab entry → close; Forward onto a lab entry → reopen it
-  addEventListener('popstate', () => {
-    const m = (location.hash || '').match(/^#lab=(\d+)$/);
-    if (U && !m) teardown(false);
-    else if (!U && m) api('/api/m/lab/product/' + m[1]).then(p => api('/api/rows/products/' + p.id)).then(row => openLab(row, 0, { reuse: true })).catch(fail);
-  });
+  const onLabPage = () => S.review && S.page === 'lab' && !S.start && !S.hist && !S.doc;
 
   function openByRow(rowId, image, opts) {
     api('/api/rows/products/' + rowId).then(row => openLab(row, image, opts)).catch(fail);
@@ -261,23 +260,31 @@
 
   // row: {id, artikel_no, name, images:[{id,name,w,h,alt}]} (images [] when from the deep-link helper)
   // image: optional source position to preselect (lightbox → Image Lab)
-  // opts (set tool only): {set, prevHash, tool} — carried across product switches inside the set
+  // opts (set tool only): {set, tool} — carried across product switches inside the set
   function openLab(row, image, opts) {
     opts = opts || {};
     const set = opts.set || null;
-    const reuse = !!U || opts.reuse === true;   // already on a lab history entry → rewrite it, don't push
-    if (U) closeLab();
+    if (!onLabPage()) return;   // the user left the page while the row loaded
+    if (U) teardown();
     // GET /api/rows/{entity}/{id} nests the fields under `values` (title = name); flatten them here
     // or artikel_no is undefined and POST /runs is rejected (422 "Error", 2026-11-10).
     const v = row.values || {};
-    row = Object.assign({}, row, { artikel_no: row.artikel_no ?? v.artikel_no, name: row.name ?? v.name ?? row.title });
-    const nr = Number(row.artikel_no);
-    if (!Number.isFinite(nr) || nr <= 0) { toast('Image Lab: Produkt hat keine Artikel-Nr.', 'err'); return; }
-    const prevHash = opts.prevHash != null ? opts.prevHash : location.hash;
+    // Upload cockpit (bare #lab, on any surface — surface = rows | page | rows+page, ADR 0026 §5 /
+    // 0037): no product row at all — the only source is the user's upload and every run is an
+    // upload run (artikel_no 0, subject 'upload').
+    const pageMode = !!opts.upload;
+    if (pageMode) {
+      row = Object.assign({}, row, { artikel_no: 0, name: '' });
+    } else {
+      row = Object.assign({}, row, { artikel_no: row.artikel_no ?? v.artikel_no, name: row.name ?? v.name ?? row.title });
+      const n = Number(row.artikel_no);
+      if (!Number.isFinite(n) || n <= 0) { toast('Image Lab: Produkt hat keine Artikel-Nr.', 'err'); return; }
+    }
+    const nr = Number(row.artikel_no) || 0;
     const last = lastGet();
     const st = {
-      el: null, timer: 0, busy: false, prevHash, productId: row.id, nr,
-      images: row.images || [], uploads: [],
+      el: null, timer: 0, busy: false, productId: row.id, nr, upload: pageMode,
+      images: pageMode ? [] : (row.images || []), uploads: [],
       source: { i: Number.isInteger(image) && image >= 0 && image < (row.images || []).length ? image : 0 },   // {i: position} or {sha, ext} (uploaded file)
       tool: MODE_LABEL[opts.tool] ? opts.tool : MODE_LABEL[last.tool] ? last.tool : (LAB_TOOLS[0] || {}).id,
       runs: [], status: null, selected: null,
@@ -288,18 +295,21 @@
     };
     U = st;
 
-    // ── header ──
-    const pill = h('span', { class: 'lab-pill' }, '…');
-    const title = '🎨 Image Lab — AD-' + nr + (row.name ? ' ' + row.name : '') + (set ? ' · ' + (set.findIndex(x => x.id === row.id) + 1) + '/' + set.length + ' ausgewählt' : '');
-    const head = h('div', { class: 'lab-head' },
-      h('button', { class: 'btn lab-close', title: 'Schließen (' + K('app.escape') + ') · ' + K('lab.prev') + '/' + K('lab.next') + ': vorheriges/nächstes Bild · ' + K('lab.flip') + ': Ergebnis ↔ sein Original · ' + K('lab.select_all') + ': alle Bilder wählen', onclick: () => closeLab(true) }, '✕ Schließen'),
-      h('div', { class: 'lab-title', title }, title),
-      pill);
+    // ── header: #title + #bar of the app frame (the page header) ──
+    const pill = h('span', { class: 'lab-pill', title: K('lab.prev') + '/' + K('lab.next') + ': vorheriges/nächstes Bild · ' + K('lab.flip') + ': Ergebnis ↔ sein Original · ' + K('lab.select_all') + ': alle Bilder wählen' }, '…');
+    const title = pageMode
+      ? 'Image Lab'
+      : 'Image Lab — AD-' + nr + (row.name ? ' ' + row.name : '') + (set ? ' · ' + (set.findIndex(x => x.id === row.id) + 1) + '/' + set.length + ' ausgewählt' : '');
+    // product-bound: a link back to the record (opens it over this page; modifier clicks via data-href)
+    const recHref = () => baseHash() + '&re=products&row=' + st.productId;
+    const back = pageMode ? null : h('a', { class: 'btn sm lab-back', href: recHref(), 'data-href': recHref(), 'data-title': 'AD-' + nr, title: t('crumb.back_to', { title: 'AD-' + nr }),
+      onclick: ev => { if (ev.button || ev.metaKey || ev.ctrlKey || ev.shiftKey) return; ev.preventDefault(); openDetail('products', st.productId, false, 'AD-' + nr); } }, '→ AD-' + nr);
 
     // ── left: sources ──
     const strip = h('div', { class: 'lab-strip' });
-    const fileIn = h('input', { class: 'lab-filein', type: 'file', accept: 'image/*' });
-    const drop = h('div', { class: 'lab-drop', tabindex: 0 }, 'Eigenes Bild hierher ziehen oder klicken');
+    const fileIn = h('input', { class: 'lab-filein', type: 'file', accept: 'image/*,.glb,.gltf,.obj,model/gltf-binary' });
+    const DROP_HINT = 'Eigenes Bild oder 3D-Modell (.glb/.gltf/.obj) hierher ziehen oder klicken';
+    const drop = h('div', { class: 'lab-drop', tabindex: 0 }, DROP_HINT);
     fileIn.onchange = () => { const f = fileIn.files && fileIn.files[0]; if (f) upload(f); fileIn.value = ''; };
     drop.onclick = () => fileIn.click();
     ['dragenter', 'dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
@@ -310,23 +320,64 @@
       if (f) upload(f);
     });
 
+    // the kernel caps every request body at 40 MB; /upload raises it to this (mod-lab MAX_UPLOAD)
+    const MAX_UPLOAD = 512 * 1024 * 1024;
+    const mb = n => (n >= 104857600 ? Math.round(n / 1048576) : (n / 1048576).toFixed(1)) + ' MB';
+    const isModel = f => /\.(glb|gltf|obj|fbx|stl)$/i.test(f.name || '') || /(model|gltf)/.test(f.type || '');
+    let uploading = false;
+
     async function upload(f) {
-      const fd = new FormData();
-      fd.append('image', f, f.name);
+      if (uploading) { warn('Es lädt noch eine Datei.'); return; }
+      if (!f.size) { warn('Die Datei ist leer (0 Bytes).'); return; }
+      if (f.size > MAX_UPLOAD) { warn('Zu groß: ' + f.name + ' hat ' + mb(f.size) + ' — erlaubt sind höchstens ' + mb(MAX_UPLOAD) + ' je Datei.'); return; }
+      const model = isModel(f);
+      uploading = true;
+      const paintPct = t => { const p = Math.round(t * 100); drop.textContent = 'Wird hochgeladen … ' + p + ' %'; say(f.name + ' (' + mb(f.size) + ') — ' + p + ' %'); };
+      drop.textContent = 'Wird hochgeladen … 0 %';
+      say((model ? 'Modell ' : 'Bild ') + f.name + ' (' + mb(f.size) + ') wird hochgeladen …', '');
       try {
-        const d = await api('/api/m/lab/upload', { body: fd });
-        st.uploads.push({ sha: d.sha, ext: d.ext });
+        const d = await uploadXHR(f, paintPct);
+        st.uploads.push({ sha: d.sha, ext: d.ext, name: f.name, size: f.size, model });
         st.source = { sha: d.sha, ext: d.ext };
         st.selected = null;
         paintSources(); paintStage();
-      } catch (e) { fail(e); }
+        say(f.name + ' hochgeladen (' + mb(f.size) + ')' + (model ? ' — unten „Faktorisieren" starten.' : ''), 'ok');
+        toast((model ? 'Modell ' : 'Bild ') + f.name + ' hochgeladen (' + mb(f.size) + ')');
+      } catch (e) {
+        const why = 'Hochladen fehlgeschlagen: ' + ((e && e.message) || e);
+        say(why, 'err');
+        toast(why, 'err');
+      } finally { uploading = false; drop.textContent = DROP_HINT; }
+    }
+
+    // XHR, not the shared api(): only XHR reports upload progress, and a 150 MB model that runs for a
+    // minute without a moving number looks like a frozen cockpit — the reason this went unnoticed.
+    function uploadXHR(f, onProgress) {
+      return new Promise((resolve, reject) => {
+        const fd = new FormData();
+        fd.append('image', f, f.name);
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/m/lab/upload');
+        xhr.setRequestHeader('x-csrf', (M && M.csrf) || '');
+        xhr.upload.onprogress = ev => { if (ev.lengthComputable) onProgress(ev.loaded / ev.total); };
+        xhr.onload = () => {
+          if (xhr.status === 401) { location.href = '/login'; reject(new Error('nicht angemeldet')); return; }
+          let j = {};
+          try { j = JSON.parse(xhr.responseText); } catch (err) { /* a plain-text error page */ }
+          if (xhr.status >= 400) { reject(new Error(j.error || xhr.statusText || ('HTTP ' + xhr.status))); return; }
+          resolve(j);
+        };
+        xhr.onerror = () => reject(new Error('Netzwerkfehler — Server nicht erreichbar'));
+        xhr.onabort = () => reject(new Error('abgebrochen'));
+        xhr.send(fd);
+      });
     }
 
     const srcKey = () => st.source.sha ? 'u' + st.source.sha : 'p' + st.source.i;
     // tool switch: hand the current tab to the next product in the set (same set, same hash)
     function switchTo(e) {
       if (e.id === st.productId) { st.multi = []; st.source = { i: 0 }; st.selected = null; paintSources(); paintStage(); return; }
-      openByRow(e.id, 0, { set, prevHash: st.prevHash, tool: st.tool });
+      openByRow(e.id, 0, { set, tool: st.tool });
     }
     function paintSources() {
       strip.textContent = '';
@@ -359,13 +410,15 @@
       });
       if (st.multi.length > 1) strip.appendChild(h('div', { class: 'lab-multi' }, st.multi.length + ' Bilder gewählt — Starten rechnet jedes einzeln, rechts als eine Karte. Klick ohne ' + (KEYS ? KEYS.MOD : '⌘/Strg') + ' = wieder ein Bild.'));
       st.uploads.forEach(u => {
-        const cell = h('div', { class: 'lab-src' + (srcKey() === 'u' + u.sha ? ' sel' : ''), title: 'Eigenes Bild ' + u.sha.slice(0, 8) },
-          h('img', { src: '/f/' + u.sha + '.' + u.ext + '?w=160', alt: '' }));
+        const label = (u.name || u.sha.slice(0, 8)) + (u.size ? ' · ' + mb(u.size) : '');
+        const cell = h('div', { class: 'lab-src' + (srcKey() === 'u' + u.sha ? ' sel' : '') + (u.model ? ' model' : ''), title: (u.model ? '3D-Modell: ' : 'Eigenes Bild: ') + label },
+          u.model ? h('div', { class: 'lab-src-3d' }, '3D') : h('img', { src: '/f/' + u.sha + '.' + u.ext + '?w=160', alt: '' }),
+          u.model ? h('div', { class: 'lab-src-nr' }, u.size ? mb(u.size) : 'Modell') : null);
         cell.onclick = () => { st.multi = []; st.source = u; st.selected = null; paintSources(); paintStage(); };
         strip.appendChild(cell);
       });
       if (!set && !st.images.length && !st.uploads.length) {
-        strip.appendChild(h('div', { class: 'lab-stage-empty' }, 'Dieses Produkt hat keine Bilder — oben eigenes Bild hochladen.'));
+        strip.appendChild(h('div', { class: 'lab-stage-empty' }, st.upload ? 'Eigenes Bild oben hochladen — dann Freisteller starten.' : 'Dieses Produkt hat keine Bilder — oben eigenes Bild hochladen.'));
       }
     }
 
@@ -462,6 +515,18 @@
 
     const colorHint = h('p', { class: 'lab-hint' }, 'Mit Hex: Klein markiert die Fläche, die Farbe wird exakt auf die Originalpixel gerechnet. Nur Farbname: Klein färbt direkt um (Farbton ungefähr). Tipp: im Bild einen Bereich aufziehen — mit Hex bleibt alles außerhalb garantiert unverändert.');
 
+    // factorize: a headless Blender run (no ComfyUI) — the uploaded 3D model is the source, not a product
+    const dirIn = h('select', { class: 'lab-in' },
+      h('option', { value: '1' }, '1 Ansicht'), h('option', { value: '8' }, '8 Ansichten (rundum)'));
+    const pxIn = h('input', { class: 'lab-in', type: 'number', min: 16, max: 1024, value: 256 });
+    const postIn = h('select', { class: 'lab-in' },
+      h('option', { value: 'off' }, 'Keine'), h('option', { value: 'palette' }, 'Palette'));
+    const factorizeField = h('div', { class: 'lab-field' },
+      h('p', { class: 'lab-hint' }, 'Faktorisiert ein hochgeladenes 3D-Modell (.glb/.gltf/.obj) mit Blender zu Sprites — lokal, ohne ComfyUI. Oben das Modell hochladen (bis 512 MB); ein großes Modell lädt ein paar Sekunden, der Fortschritt steht am Ablagefeld.'),
+      h('label', {}, 'Ansichten'), dirIn,
+      h('label', {}, 'Kachelgröße (Pixel)'), pxIn,
+      h('label', {}, 'Nachbearbeitung'), postIn);
+
     const stepsIn = h('input', { class: 'lab-in', type: 'number', min: 1, max: 60, value: 16 });
     const seedIn = h('input', { class: 'lab-in', type: 'number', placeholder: 'zufällig' });
     const adv = h('details', { class: 'lab-adv' },
@@ -486,7 +551,7 @@
 
     // one field block per tool id in the registry; a tool the registry gains without a block here gets
     // the plain edit field, so a new entry can never crash the cockpit.
-    const fields = { freisteller: h('div', { class: 'lab-field' }, hintNobg), bearbeiten: editField, umfaerben: h('div', { class: 'lab-field' }, colorField, colorHint) };
+    const fields = { freisteller: h('div', { class: 'lab-field' }, hintNobg), bearbeiten: editField, umfaerben: h('div', { class: 'lab-field' }, colorField, colorHint), factorize: factorizeField };
     const fieldBox = h('div', {}, fields[st.tool] || editField);
     function setMode(m) {
       if (!MODE_LABEL[m]) m = (LAB_TOOLS[0] || {}).id;   // an unknown/legacy id was never in the registry
@@ -613,7 +678,7 @@
         stageBar.appendChild(h('span', { class: 'lab-hint' }, st.box ? 'Nachbessern: Bereich gesetzt — Starten rechnet nur ihn neu' : 'Nachbessern: Bereich im Ergebnis aufziehen'));
         if (st.box) stageBar.appendChild(h('button', { class: 'btn sm', onclick: () => { st.box = null; paintStage(); } }, 'Bereich löschen'));
         mirrorBtns().forEach(b => stageBar.appendChild(b));
-        stageBar.appendChild(replaceBtn(run));
+        if (!st.upload) stageBar.appendChild(replaceBtn(run));
         stageView.appendChild(img);
         armBox(img, 'r' + run.run_id); placeBox();
         paintInfo('run=' + run.run_id);
@@ -713,7 +778,6 @@
       try {
         const d = await api('/api/m/lab/runs/' + id + '/new-product', { body: {} });
         pushUndo(d.batch, 'AD-' + d.artikel_no + ' angelegt');
-        closeLab();
         openDetail('products', d.product_id, false, `AD-${d.artikel_no}`);
       } catch (e) { fail(e); }
     }
@@ -748,11 +812,15 @@
       }
       const dls = [];
       if (run.status === 'done') {
-        acts.push(h('button', { class: 'btn sm', onclick: () => applyRun(run.run_id, 'append') }, 'Zu den Bildern hinzufügen'));
-        if (run.tool === 'umfaerben') acts.push(h('button', { class: 'btn sm', onclick: () => newProduct(run.run_id) }, 'Als neues Produkt anlegen'));
-        acts.push(replaceBtn(run));
-        dls.push(h('a', { class: 'btn sm', href: '/api/m/lab/view/' + run.run_id + '?dl=jpg', download: 'AD-' + run.artikel_no + '-lab-' + run.run_id + '.jpg' }, 'JPG'));
-        dls.push(h('a', { class: 'btn sm', href: '/api/m/lab/view/' + run.run_id + '?dl=png', download: 'AD-' + run.artikel_no + '-lab-' + run.run_id + '.png' }, 'PNG'));
+        // no product target on a page-shaped instance: the output file itself is the result
+        if (!st.upload) {
+          acts.push(h('button', { class: 'btn sm', onclick: () => applyRun(run.run_id, 'append') }, 'Zu den Bildern hinzufügen'));
+          if (run.tool === 'umfaerben') acts.push(h('button', { class: 'btn sm', onclick: () => newProduct(run.run_id) }, 'Als neues Produkt anlegen'));
+          acts.push(replaceBtn(run));
+        }
+        const fbase = (run.artikel_no ? 'AD-' + run.artikel_no : 'image') + '-lab-' + run.run_id;
+        dls.push(h('a', { class: 'btn sm', href: '/api/m/lab/view/' + run.run_id + '?dl=jpg', download: fbase + '.jpg' }, 'JPG'));
+        dls.push(h('a', { class: 'btn sm', href: '/api/m/lab/view/' + run.run_id + '?dl=png', download: fbase + '.png' }, 'PNG'));
       }
       if (run.status !== 'pending' && run.status !== 'running') {
         dls.push(h('span', { class: 'lab-sp' }));
@@ -806,7 +874,7 @@
       if (errs.length) kids.push(h('div', { class: 'lab-err' }, errs.map(r => '#' + r.run_id + ': ' + r.error).join(' · ')));
       const acts = [];
       if (active.length) acts.push(h('button', { class: 'btn sm danger', onclick: async () => { for (const r of active) await stopRun(r.run_id); } }, 'Alle stoppen'));
-      if (done.length) {
+      if (done.length && !st.upload) {
         const ids = picked.map(r => r.run_id);
         acts.push(h('button', { class: 'btn sm', disabled: !ids.length, onclick: () => applyMany(ids, 'append') }, 'Zu den Bildern hinzufügen (' + ids.length + ')'));
         acts.push(h('button', { class: 'btn sm primary', disabled: !ids.length, title: 'Ersetzt die Ausgangsbilder aller ✓-Ergebnisse auf einmal (ein Rückgängig stellt alle wieder her)', onclick: ev => { ev.stopPropagation(); applyMany(ids, 'replace'); } }, 'Bild ersetzen (' + ids.length + ')'));
@@ -846,6 +914,8 @@
       const body = { artikel_no: nr, tool: st.tool };
       // a box drawn on a shown result = Nachbessern from that result (only the box changes)
       const fix = st.box && /^r\d+$/.test(st.boxKey || '') && st.selected === Number(st.boxKey.slice(1));
+      // page-shaped cockpit: there is no product image to fall back on — the upload is the source
+      if (st.upload && !fix && !st.source.sha && st.multi.length <= 1) { warn('Erst ein Bild hochladen.'); return; }
       if (fix) { body.from_run = st.selected; body.bbox = st.box; }
       else if (st.multi.length > 1) body.images = st.multi.slice();
       else if (st.source.sha) body.upload_sha = st.source.sha; else body.image = st.source.i;
@@ -863,6 +933,15 @@
         body.value = valueIn.value.trim();
         body.hex = hexIn.value.trim();
         body.extra = extraIn.value.trim();
+      }
+      if (st.tool === 'factorize') {
+        if (!st.source.sha) { warn('Erst ein 3D-Modell (.glb/.gltf/.obj) oben hochladen.'); return; }
+        const up = st.uploads.find(u => u.sha === st.source.sha);
+        if (up && !up.model) { warn('Das ist kein 3D-Modell (' + (up.name || 'Bild') + ') — bitte eine .glb/.gltf/.obj-Datei hochladen.'); return; }
+        body.directions = parseInt(dirIn.value, 10) === 8 ? 8 : 1;
+        const px = parseInt(pxIn.value, 10);
+        body.target_px = (px >= 16 && px <= 1024) ? px : 256;
+        body.post = postIn.value === 'palette' ? 'palette' : 'off';
       }
       if (!fix && st.tool !== 'freisteller' && st.box && st.boxKey === srcKey()) body.bbox = st.box;
       const steps = parseInt(stepsIn.value, 10);
@@ -904,7 +983,7 @@
         // finished runs → system notification when zwerk is not in front (desktop app + browser, sysNotify in app.js)
         st.runs.filter(r => wasActive.has(r.run_id) && (r.status === 'done' || r.status === 'error')).forEach(r => {
           const what = RUN_LABEL[r.tool] || r.tool;
-          sysNotify(r.status === 'done' ? '🎨 Image Lab fertig' : '🎨 Image Lab Fehler', 'AD-' + nr + ' · ' + what + ' #' + r.run_id);
+          sysNotify(r.status === 'done' ? '🎨 Image Lab fertig' : '🎨 Image Lab Fehler', (st.upload ? 'Image Lab' : 'AD-' + nr) + ' · ' + what + ' #' + r.run_id);
         });
         paintStatus();
         paintGo();
@@ -916,7 +995,7 @@
     // Cmd/Ctrl+Z (app.js) undid something → reload the product's pictures and the queue
     st.onUndone = async () => {
       if (U !== st) return;
-      try { const row2 = await api('/api/rows/products/' + st.productId); st.images = row2.images || []; paintSources(); } catch (e) { /* best effort */ }
+      if (!st.upload) { try { const row2 = await api('/api/rows/products/' + st.productId); st.images = row2.images || []; paintSources(); } catch (e) { /* best effort */ } }
       refresh();
     };
     document.addEventListener('zw:undone', st.onUndone);
@@ -1002,21 +1081,81 @@
       paintSources(); paintStage(); paintQueue();
     };
 
-    // ── mount ──
-    st.el = h('div', { class: 'lab-overlay' }, head, h('div', { class: 'lab-body' }, left, main, queue));
-    document.body.appendChild(st.el);
-    if (reuse) history.replaceState({ zwlab: 1 }, '', '#lab=' + nr); else history.pushState({ zwlab: 1 }, '', '#lab=' + nr);
+    // ── mount into the app frame: #title, #bar, #view (ADR 0029 §4 — a page, never a fixed overlay) ──
+    pageTitle('lab', title); $('#title').title = title;   // kernel: the lab's icon (header image or glyph) + text, then the crumbs
+    $('#bar').replaceChildren(...[back, pill].filter(Boolean));
+    // data-submit-scope: the kernel's ⌘↩ (dialog.submit) clicks this page's [data-submit] button
+    st.el = h('div', { class: 'lab-page', 'data-keys-own': '', 'data-submit-scope': '' }, h('div', { class: 'lab-body' }, left, main, queue));
+    $('#view').replaceChildren(st.el);
+    st.mo = new MutationObserver(() => { if (!st.el.isConnected) { if (U === st) teardown(); } });
+    st.mo.observe($('#view'), { childList: true });
     document.addEventListener('keydown', escKey);
-    setMode(st.tool);
+    // build the tool tabs now: when the /tools fetch landed before this cockpit opened (the normal case
+    // after any navigation), its late rebuildTabs() call found no cockpit and the tab strip stayed empty
+    rebuildTabs();   // also runs setMode(st.tool)
     paintSwatch();
     paintSources();
     paintStage();
     paintQueue();
     tick();
-    st.timer = setInterval(tick, 2000);
+    // the poll ends itself once the page is gone (a view that rendered into #view without replacing it)
+    st.timer = setInterval(() => { if (U !== st || !st.el.isConnected || !onLabPage()) { if (U === st) teardown(); return; } tick(); }, 2000);
   }
 
-  // ── entry points ──────────────────────────────────────────────────────────────────────────────
+  // ── the page (ADR 0029): #lab · #lab&nr=<AD>[&img=<i>] · #lab&ids=<row ids> ─────────────────────
+  // Every instance has the page; the app lists it in its nav when its surface has a page (ADR 0037).
+  // Upload cockpit: no product row — the source is the user's upload and every run is an upload run.
+  function openLabUpload() { openLab({ id: 0, artikel_no: 0, name: '' }, 0, { upload: true }); }
+  // the page's own address (without a record opened over it / the window flag): what baseHash() returns
+  function labAddr(hash) {
+    const q = new URLSearchParams(/^#lab(&|$)/.test(hash || '') ? hash.slice(4) : '');
+    const o = new URLSearchParams();
+    ['nr', 'ids', 'img'].forEach(k => { if (q.get(k)) o.set(k, q.get(k)); });
+    const s = o.toString().replace(/%2C/gi, ',');
+    return '#lab' + (s ? '&' + s : '');
+  }
+  let curAddr = '#lab';
+  function showLabPage() {
+    const addr = labAddr(location.hash);
+    if (U) teardown();
+    // synchronously a page (the kernel's hashchange reads S right after show() returns)
+    if (S.detail || $('#detail').classList.contains('open')) closeDetail();   // like showQueue: before S changes
+    S.review = true; S.page = 'lab'; S.start = false; S.hist = false; S.doc = null; curAddr = addr; renderSide();
+    // address: a lab address stays (a record opened over it keeps its &re=…&row=); any other → push #lab
+    if (!/^#lab(&|$)/.test(location.hash)) pageHash(addr);
+    else if (!/(^#|&)row=/.test(location.hash) && location.hash !== addr) history.replaceState(history.state, '', addr);
+    pageTitle('lab'); $('#title').title = ''; $('#tabs').innerHTML = ''; $('#bar').innerHTML = ''; $('#selbar').classList.remove('on'); $('#gear').hidden = true;
+    $('#view').replaceChildren(waitBox());
+    const q = new URLSearchParams(addr.slice(4));
+    const ids = (q.get('ids') || '').split(',').map(Number).filter(n => n > 0), nr = Number(q.get('nr')), img = Number(q.get('img')) || 0;
+    if (ids.length > 1) openSet(ids);
+    else if (ids.length === 1) openByRow(ids[0], img);
+    else if (nr > 0) api('/api/m/lab/product/' + nr).then(p => api('/api/rows/products/' + p.id)).then(row => openLab(row, img))
+      .catch(e => { if (onLabPage() && curAddr === addr) $('#view').replaceChildren(h('div', { class: 'lab-stage-empty' }, 'AD-' + nr + ': ' + (e && e.message || e))); });
+    else openLabUpload();
+  }
+  zw.pages.lab = { title: 'Image Lab', icon: '🎨', show: showLabPage, addr: () => curAddr };
+  // surface "rows" reaches the page from its row actions only: not listed in the ⌘O switcher (ADR 0037)
+  api('/api/m/lab/surface').then(d => { if (d && d.surface === 'rows') zw.pages.lab.search = false; }).catch(() => {});
+  // another lab address while the page is open (typed / pasted / a row action) → show it; the kernel only
+  // calls show() when the page itself changes
+  addEventListener('hashchange', () => {
+    // a legacy #lab=<nr> pasted into an open app (no reload): the same redirect as at script load.
+    // This listener is registered before the kernel's (module scripts run before boot), so the kernel sees the new form.
+    const legacy = (location.hash || '').match(/^#lab=(\d+)$/);
+    if (legacy) { history.replaceState(null, '', '#lab&nr=' + legacy[1]); if (onLabPage()) { showLabPage(); return; } }
+    if (!onLabPage() || !/^#lab(&|$)/.test(location.hash) || /(^#|&)row=/.test(location.hash)) return;
+    if (labAddr(location.hash) !== curAddr) showLabPage();
+  });
+  // Row actions (row-shaped instance): go to the page address, honouring the window rules (openIn).
+  function goRow(rowId, image) {
+    api('/api/rows/products/' + rowId).then(r => {
+      const n = Number(r.artikel_no ?? (r.values || {}).artikel_no);
+      if (!Number.isFinite(n) || n <= 0) { toast('Image Lab: Produkt hat keine Artikel-Nr.', 'err'); return; }
+      openIn('#lab&nr=' + n + (Number.isInteger(image) && image > 0 ? '&img=' + image : ''), 'here');
+    }).catch(fail);
+  }
+
   zw.registerModule({
     id: 'lab',
     actions: {
@@ -1024,32 +1163,15 @@
       lab: c => {
         const id = c && c.ids && c.ids[0];
         if (id == null) return;
-        openByRow(id, c.image);
+        goRow(id, c.image);
       },
       // selection action: ctx.ids = the selected product row ids (getter, read at click time)
       'lab-set': c => {
         const ids = (c && c.ids) || [];
         if (!ids.length) return;
-        if (ids.length === 1) openByRow(ids[0]); else openSet(ids);
+        if (ids.length === 1) goRow(ids[0]); else openIn('#lab&ids=' + ids.join(','), 'here');
       },
     },
   });
 
-  // Deep link #lab=<artikel_no>: boot() rewrites the hash, so the wait loop below only checks
-  // that the core is up; opening re-sets #lab=<nr> itself (close restores the previous hash).
-  if (LAB_HASH) {
-    const nr = Number(LAB_HASH[1]);
-    let waited = 0;
-    const t = setInterval(() => {
-      waited += 200;
-      let ready = false;
-      try { ready = typeof M !== 'undefined' && M && !!M.csrf && typeof api === 'function' && typeof h === 'function'; } catch (e) { /* TDZ until app.js ran */ }
-      if (!ready) { if (waited >= 10000) { clearInterval(t); toast('Image Lab: Der Kern startet zu langsam — Seite neu laden.', 'warn'); } return; }
-      clearInterval(t);
-      api('/api/m/lab/product/' + nr)
-        .then(p => api('/api/rows/products/' + p.id))
-        .then(openLab)
-        .catch(e => fail(new Error('AD-' + nr + ': ' + (e && e.message || e))));
-    }, 200);
-  }
 }());
