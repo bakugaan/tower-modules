@@ -21,10 +21,10 @@
 //!
 //! Queue mode (`ZWERK_LAB_QUEUE=on`, plan tower-queue step 6): each run is one job at the machine-wide
 //! admission daemon `tower-queued` (contract `platform/queue-contract.md`). The worker enqueues the
-//! run's needs (gpu0 + ram + lane `comfy`), waits for the grant, runs, renews the job while running and
-//! reports step-done. The local model is handed off by the daemon: while it is loaded the worker registers a
-//! proxy lease for it (holder `model@zwerk-lab`, lane `comfy`, release hook `POST /_gate/unload`,
-//! `drop_on_ok`), so the daemon's hook replaces the worker's own up-front unload. The gate's own
+//! run's needs (gpu0 + ram + lanes `gpu` + `llm`, meta origin `image-lab`), waits for the grant, runs,
+//! renews the job while running and reports step-done. The local model is handed off by the daemon: while
+//! it is loaded the worker registers a proxy lease for it (holder `model@zwerk-lab`, lane `gpu`, release hook
+//! `POST /_gate/unload`, `drop_on_ok`), so the daemon's hook replaces the worker's own up-front unload. The gate's own
 //! before_load hook is untouched (step 8). The post-grant RAM guard stays as the net for the model's
 //! ~10 s reload window until the model queues itself. Daemon unreachable ⇒ today's path.
 
@@ -143,14 +143,18 @@ impl Config {
 pub const NEED_GPU0_MIB: u64 = 14_000;
 /// ram claim: 32 GiB + the daemon's 4 GiB ram margin = today's 36 GB MemAvailable guard.
 pub const NEED_RAM_MIB: u64 = 32_768;
-pub const LANE: &str = "comfy";
-/// The local chat model's lane (ADR 0038): a model session holds it while it works, so a run waits for the
-/// session's hold to end instead of unloading the model in the middle of it.
-pub const MODEL_LANE: &str = "model";
+/// The GPU lock (queue lane, `resources.toml`): held by whoever has weights in VRAM — the loaded local chat
+/// model (its lease) or a running Image Lab step.
+pub const LANE: &str = "gpu";
+/// The local chat model's turn lock (ADR 0038): a model session holds it while it works, so a run waits for
+/// the session's hold to end instead of unloading the model in the middle of it.
+pub const MODEL_LANE: &str = "llm";
+/// `meta.origin` of the worker's queue items (the Jobs table's Origin column).
+pub const ORIGIN: &str = "image-lab";
 /// Holder name of the proxy lease the worker registers for an already loaded local model.
 pub const MODEL_HOLDER: &str = "model@zwerk-lab";
 
-/// The run's step needs: lanes `comfy` + `model`. A warm engine (unit already up) claims only the lanes:
+/// The run's step needs: lanes `gpu` + `llm`. A warm engine (unit already up) claims only the lanes:
 /// its VRAM/RAM are already in use, and nvidia-smi cannot tell whose, so a device claim would never pass
 /// the reality check.
 pub fn job_needs(warm: bool) -> tower_queue::Needs {
@@ -229,7 +233,7 @@ async fn drop_lease(engine: &Arc<dyn Engine>, lease: Option<u64>) {
     }
 }
 
-/// The proxy lease for a loaded local model: lane `comfy`, hook = gate /_gate/unload (drops on 2xx).
+/// The proxy lease for a loaded local model: lane `gpu`, hook = gate /_gate/unload (drops on 2xx).
 /// Priority 1 puts it ahead of the waiting run, so a re-armed lease (model reloaded while the run still
 /// waits) is admitted at once and its hook fires for the run again. It claims no device: the model's memory is real
 /// usage the daemon already sees via nvidia-smi / MemAvailable.
@@ -241,7 +245,7 @@ pub fn model_lease(ttl_s: u64, env: LabEnv) -> tower_queue::NewLease {
         // wait=100 stays under the daemon's 120 s hook timeout
         hook: Some(tower_queue::Hook { url: format!("{}/_gate/unload?wait=100", gate_base(env)), method: "POST".into(), body: Some(json!({})), drop_on_ok: true }),
         priority: 1,
-        wait_s: None,
+        ..Default::default()
     }
 }
 
@@ -257,7 +261,7 @@ async fn admit(db: &Arc<Db>, engine: &Arc<dyn Engine>, cfg: &Config, id: i64, wa
             Err(e) => return Admit::Fallback(format!("Modell-Lease: {e}")),
         }
     }
-    let job = NewJob { name: format!("Image Lab Lauf {id}"), holder: Some(crate::ACTOR.into()), priority: 0, steps: vec![job_needs(warm)], ttl_s: Some(cfg.queue_ttl_s), ..Default::default() };
+    let job = NewJob { name: format!("Image Lab Lauf {id}"), holder: Some(crate::ACTOR.into()), priority: 0, steps: vec![job_needs(warm)], ttl_s: Some(cfg.queue_ttl_s), meta: Some(json!({ "origin": ORIGIN })) };
     let job_id = match engine.q_enqueue(job).await {
         Ok(it) => it.id,
         Err(e) => {
@@ -1469,7 +1473,7 @@ mod tests {
         let dev = |n: &str, kind, total| Device { name: n.into(), kind, label: None, total, margin: 0 };
         tower_queue::sched::Sched::new(Resources {
             devices: vec![dev("gpu0", DevKind::Gpu { index: 0 }, 16303), dev("ram", DevKind::Ram, 63632)],
-            lanes: vec!["model".into(), "comfy".into(), "net".into()],
+            lanes: vec!["llm".into(), "gpu".into(), "net".into()],
             timing: Timing::default(),
         })
     }
@@ -1893,8 +1897,9 @@ mod tests {
         assert_eq!(items.len(), 1);
         let j = &items[0];
         assert_eq!((j.kind, j.state), (tower_queue::Kind::Job, tower_queue::State::Done));
-        assert_eq!(j.steps[0], job_needs(false), "cold run claims gpu0 + ram + lanes comfy and model");
-        assert_eq!(j.steps[0].lanes, vec!["comfy".to_string(), "model".to_string()]);
+        assert_eq!(j.steps[0], job_needs(false), "cold run claims gpu0 + ram + lanes gpu and llm");
+        assert_eq!(j.steps[0].lanes, vec!["gpu".to_string(), "llm".to_string()]);
+        assert_eq!(j.meta.as_ref().and_then(|m| m["origin"].as_str()), Some(ORIGIN), "the Jobs table shows where the run came from");
         assert_eq!(j.steps[0].devices.get("gpu0"), Some(&NEED_GPU0_MIB));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1932,7 +1937,7 @@ mod tests {
     async fn queue_waits_behind_holder_and_cancel_cancels_the_job() {
         let (db, dir, sha) = setup("qwait");
         let fake = Fake::new(HistoryMode::OkAfter).with_queue();
-        // someone else holds lane comfy (no hook) → the run waits
+        // someone else holds lane gpu (no hook) → the run waits
         {
             let mut g = fake.queue.lock().unwrap();
             let s = g.as_mut().unwrap();
