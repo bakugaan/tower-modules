@@ -13,7 +13,7 @@
 //! - One WriteHook [`rules::DossierRules`] holds every rule (close-on-replace, unknown key, secrets, slug, cycles).
 //! - Entity `dossier_event` (ADR 0031): dated context on a dossier (timeline; facts stay single-truth values).
 //! - MCP ([`tools`]): readers `dossier`, `fact`; writers `fact_set`, `dossier_attach`, `dossier_event`.
-//! - [`port`]: the YAML seed import (`dossier-import`) and the vault export (`dossier-export`).
+//! - [`port`]: the YAML seed import (`dossier-import`).
 
 pub mod port;
 pub mod rules;
@@ -133,20 +133,17 @@ impl Lang {
 /// An instance of the dossier module — a config value (ADR 0022 §1).
 #[derive(Debug, Clone)]
 pub struct DossierInstance {
-    /// App name: the export subfolder `_context/dossier/<app>/` and the banner ("edit in <app_label>").
-    pub app: &'static str,
-    pub app_label: &'static str,
     pub lang: Lang,
 }
 
 impl DossierInstance {
-    /// TriebWerk's instance: English, export `_context/dossier/triebwerk/`.
+    /// TriebWerk's instance: English.
     pub fn private() -> DossierInstance {
-        DossierInstance { app: "triebwerk", app_label: "TriebWerk", lang: Lang::En }
+        DossierInstance { lang: Lang::En }
     }
-    /// zwerk's instance: German, export `_context/dossier/zwerk/`.
+    /// zwerk's instance: German.
     pub fn zeitwerk() -> DossierInstance {
-        DossierInstance { app: "zwerk", app_label: "zwerk", lang: Lang::De }
+        DossierInstance { lang: Lang::De }
     }
 }
 
